@@ -30,6 +30,10 @@ def account(args):
 
 def run(args):
     cmd = args.command
+    if cmd == "model":
+        from .semantic import fetch
+
+        return fetch(args.directory)
     if cmd == "account":
         return account(args)
     if cmd == "serve":
@@ -80,6 +84,10 @@ def main():
         prog="ain", description="Exchange evidence-backed lessons with your agents."
     )
     sub = ap.add_subparsers(dest="command", required=True)
+    models = sub.add_parser("model").add_subparsers(required=True)
+    models.add_parser("fetch").add_argument(
+        "--directory", type=Path, default=Path("~/.cache/ain/e5-small")
+    )
     for name, desc in [
         ("demo", "Run a disposable two-agent exchange"),
         ("mcp", "Run stdio tools (install the mcp extra)"),

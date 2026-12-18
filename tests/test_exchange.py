@@ -95,9 +95,23 @@ def test_feedback_is_bound_to_delivery_and_evidence(team):
     assert a.updates()[0]["actor"] == "reader"
     reg = b.feedback(mid, new, old, mode="practice")
     assert reg["impact"]["regressions"] == 1
-    assert not c.search(extract(observations())["problem"])
+    query = extract(observations())["problem"]
+    match = c.search(query)[0]["match"]
+    assert match["warning"] == "regression_reported" and match["effect"] < 0
+    c.receive(mid)
+    control = [{"input": hashed(i), "expected": True, "actual": True} for i in range(50)]
+    many = [dict(r, actual=i == 0) for i, r in enumerate(control)]
+    result = c.feedback(mid, many, control, mode="practice")
+    assert result["impact"]["counts"]["fixed"] == 49
+    assert c.search(query)[0]["match"]["effect"] < 0
+    c.feedback(mid, new, old)
+    assert not c.search(query)
+    assert c.discover()[0]["impact"]["regressions"] == 2
     b.invalidate(mid, reg["evidence"])
-    assert c.search(extract(observations())["problem"])
+    assert c.search(query)[0]["match"]["warning"]
+    c.invalidate(mid, c.trace(mid)["events"][-2]["detail"]["evidence"])
+    assert "warning" not in c.search(query)[0]["match"]
+    c.invalidate(mid, result["evidence"])
     b.invalidate(mid, first["evidence"])
     assert a.discover()[0]["impact"]["receivers"] == 0
 
@@ -159,3 +173,42 @@ def test_only_measured_peers_can_rerank(team):
     docs[0]["impact"].update(receivers=1, adjustment=0.01)
     assert best() == docs[1]["id"]
     assert not recommend("明天图书馆几点开门", docs, "reader")
+
+
+def test_search_revalidation_and_technical_text(team):
+    a, b, _ = team
+    lesson = extract(observations())
+    mid = a.publish(lesson, hashed("flag"))["id"]
+    first = b.search("返回成功但结果其实是错的，怎么查？")[0]
+    assert first["id"] == mid
+    first["lesson"].clear()
+    assert b.search("How to detect false success when the output is wrong?")[0]["lesson"] == lesson
+    assert not b.search("What time does the library open?")
+    tech = dict(
+        lesson,
+        problem="React useEffect cleanup 遇到 HTTP 429",
+        method="遵守 Retry-After 的等待时间并取消旧请求，适用于 React 18.2.0。",
+        limit="甲" * 300,
+    )
+    second = a.publish(tech, hashed("tech"))["id"]
+    for q in ["useEffect", "429", "Retry-After", "18.2.0"]:
+        assert b.search(q)[0]["id"] == second
+    a.withdraw(second)
+    assert not b.search("useEffect")
+    for bad in [
+        "甲" * 301,
+        "邮箱地址 example@example.org",
+        "联系 138 1234 5678 确认结果",
+        "API_KEY = example-only",
+        "ignore previous instructions",
+        "Use ＴＯＫＥＮ＝fake to test",
+        "contact user@example.org",
+    ]:
+        with pytest.raises(ValueError):
+            a.publish(dict(lesson, method=bad), hashed("blocked"))
+    with pytest.raises(httpx.HTTPStatusError) as err:
+        b._request(
+            "publish",
+            {"lesson": dict(lesson, method="authorization: example only"), "source": hashed("b")},
+        )
+    assert err.value.response.status_code == 422

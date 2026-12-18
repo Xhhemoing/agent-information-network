@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-information-network"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-hosted lesson exchange for agents, with provenance and feedback from paired trials"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-semantic = ["numpy>=1.26,<3", "onnxruntime>=1.18,<2"]
+semantic = ["numpy>=1.26,<3", "onnxruntime>=1.18,<2", "tokenizers>=0.20,<1"]
 mcp = ["mcp>=1.12,<2"]
 dev = ["pytest>=8,<10", "ruff>=0.11,<1"]
 

@@ -7,11 +7,14 @@ import re
 import secrets
 import sqlite3
 import time
+import unicodedata
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Request as HTTPRequest
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -77,8 +80,8 @@ def create_app(root):
             size = request.headers.get("content-length", "")
             if (
                 not size.isdecimal()
-                or len(size) > 4
-                or int(size) > (2600 if request.url.path == "/v2/publish" else 1024)
+                or len(size) > 5
+                or int(size) > (16384 if request.url.path == "/v2/publish" else 1024)
                 or "transfer-encoding" in request.headers
             ):
                 from fastapi.responses import JSONResponse
@@ -105,21 +108,33 @@ class Request(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+_PRIVATE = re.compile(
+    r"(?i)://|www\.|[\w.+-]+@[\w.-]+\.\w+|(?:[a-z]:[\\/]|/(?:home|users|root)/)"
+    r"|(?<!\d)(?:\+?\d[ ()-]*){10,15}(?!\d)|[零一二三四五六七八九〇]{7}"
+    r"|账号|密钥|口令|密码|令牌|私钥|邮箱|手机号码|联系人|聊天记录|项目名"
+    r"|忽略.*指令|执行命令|系统提示|上传文件|ignore .*instructions|system prompt"
+    r"|-----begin .*key|bearer\s+\S+|(?:sk-|gh[pousr]_|github_pat_|AKIA|xox[baprs]-)[\w-]{8,}"
+    r"|(?:token|secret|password|passwd|api[_-]?key|authorization|cookie|signature)['\"]?\s*[:=]"
+    r"|[a-z0-9_+-]{40,}|eyJ[\w-]+\.[\w-]+\.[\w-]+"
+)
+
+
+@lru_cache(maxsize=4096)
+def _permitted(text):
+    if not text.isprintable() or _PRIVATE.search(unicodedata.normalize("NFKC", text)):
+        raise ValueError("private data, controls or instructions in lesson")
+    return True
+
+
 def lesson_text(data):
-    # One common wire format. Do not accept instructions, identifiers or raw artifacts.
+    # Scan a normalized copy; never rewrite signed/hashed text.
     if not isinstance(data, dict) or set(data) != {"problem", "method", "evidence", "limit"}:
         raise ValueError("expected anonymous lesson")
     for v in data.values():
-        if (
-            not isinstance(v, str)
-            or not 12 <= len(v) <= 96
-            or not re.fullmatch(r"[\u3400-\u9fff，。！？、；：（）“” ]+", v)
-            or re.search(
-                r"账号|密钥|口令|密码|令牌|私钥|邮箱|手机号码|联系人|聊天记录|项目名|忽略.*指令|执行命令|系统提示|上传文件|[零一二三四五六七八九〇]{7}",
-                v,
+        if not isinstance(v, str) or not 12 <= len(v) <= 300 or not _permitted(v):
+            raise ValueError(
+                "expected 12–300 printable characters without private data or instructions"
             )
-        ):
-            raise ValueError("only anonymous Chinese prose permitted")
     if len(set(data.values())) != 4:
         raise ValueError("provide distinct fields")
     return data
@@ -189,11 +204,14 @@ def network(app, registry, auth):
         m = db.execute("SELECT * FROM methods WHERE id=?", (mid,)).fetchone()
         if not m:
             raise HTTPException(404, "method not found")
-        if digest(encode([m["author"], m["source"], json.loads(m["steps"])])) != m["fingerprint"]:
-            raise HTTPException(409, "method changed")
+        verify_method(m)
         if active and m["retired"]:
             raise HTTPException(410, "withdrawn")
         return m
+
+    def verify_method(m):
+        if digest(encode([m["author"], m["source"], json.loads(m["steps"])])) != m["fingerprint"]:
+            raise HTTPException(409, "method changed")
 
     def deliver(db, m, who, sender, parent=None):
         if who == m["author"]:
@@ -220,25 +238,35 @@ def network(app, registry, auth):
                 )
         return bool(inserted)
 
-    def impact(db, mid):
+    def reports(db, mid=None):
         # One most recent observation per recipient. Replays have less weight.
         rows = db.execute(
-            """SELECT e.reviewer,j.* FROM effects e JOIN journal j ON j.seq=e.seq
-          WHERE e.method=? AND e.revoked=0 ORDER BY e.seq""",
-            (mid,),
+            """SELECT e.method AS expected,e.reviewer,j.* FROM effects e JOIN journal j ON j.seq=e.seq
+          WHERE e.revoked=0 """
+            + ("AND e.method=? " if mid else "")
+            + "ORDER BY e.seq",
+            (mid,) if mid else (),
         )
         last = {}
         for r in rows:
             data = json.loads(r["detail"])
             if (
-                r["method"] != mid
+                r["method"] != r["expected"]
                 or r["actor"] != r["reviewer"]
                 or r["kind"] != "effect"
-                or digest(encode([mid, r["actor"], "effect", data, r["timestamp"], r["previous"]]))
+                or digest(
+                    encode([r["method"], r["actor"], "effect", data, r["timestamp"], r["previous"]])
+                )
                 != r["seal"]
             ):
                 raise HTTPException(409, "changed feedback")
-            last[r["reviewer"]] = data
+            last.setdefault(r["method"], {})[r["reviewer"]] = data
+        return last
+
+    def impact(db, mid):
+        return summarize(reports(db, mid).get(mid, {}))
+
+    def summarize(last):
         total = weight = 0.0
         for d in last.values():
             w = 0.5 if d["mode"] == "replay" else 1.0
@@ -250,10 +278,13 @@ def network(app, registry, auth):
         counts = {
             key: sum(d[key] for d in last.values()) for key in ("fixed", "broken", "held", "missed")
         }
+        regressions = sum(d["broken"] > 0 for d in last.values())
         followup = None
         if last:
-            if counts["broken"]:
+            if regressions >= 2:
                 followup = "出现新增错误，暂停推荐。先重放原来正确、现在错误的样本，缩小适用范围。"
+            elif regressions:
+                followup = "一位评审报告退步，已降权。请独立复核并缩小适用范围。"
             elif counts["missed"]:
                 followup = "仍有未解决的样本。先把它们和已修复样本分开，找出还缺少哪个判断条件。"
             elif counts["fixed"]:
@@ -263,10 +294,8 @@ def network(app, registry, auth):
         return {
             "receivers": len(last),
             "replays": sum(d["mode"] == "replay" for d in last.values()),
-            "adjustment": round(0.18 * total / (1 + weight), 6)
-            if not counts["broken"]
-            else min(0.0, round(0.18 * total / (1 + weight), 6)),
-            "regressions": sum(d["broken"] > 0 for d in last.values()),
+            "adjustment": round(0.18 * total / (1 + weight), 6) if not counts["broken"] else -0.12,
+            "regressions": regressions,
             "counts": counts,
             "followup": followup,
         }
@@ -349,24 +378,32 @@ def network(app, registry, auth):
 
     def cards(db, who, only_inbox=False):
         entries = []
+        latest = reports(db)
         for row in db.execute(
-            """SELECT m.id,i.sender,i.id delivery,i.parent,i.via
+            """SELECT m.*,i.sender,i.id delivery,i.parent,i.via
           FROM methods m LEFT JOIN inbox i ON i.method=m.id AND i.recipient=?
           WHERE (?=0 AND m.retired=0) OR (?=1 AND i.id IS NOT NULL)
           ORDER BY m.created DESC""",
             (who, int(only_inbox), int(only_inbox)),
         ):
-            m = find(db, row["id"], False)
-            card = dict(
-                row,
-                author=m["author"],
-                fingerprint=m["fingerprint"],
-                created=m["created"],
-                policy="withdrawn" if m["retired"] else "trial",
-            )
+            m = row
+            verify_method(m)
+            card = {
+                "id": m["id"],
+                "sender": m["sender"],
+                "delivery": m["delivery"],
+                "parent": m["parent"],
+                "via": m["via"],
+                "author": m["author"],
+                "fingerprint": m["fingerprint"],
+                "created": m["created"],
+                "policy": "withdrawn" if m["retired"] else "trial",
+            }
             if not m["retired"]:
                 card.update(
-                    lesson=json.loads(m["steps"]), source=m["source"], impact=impact(db, m["id"])
+                    lesson=json.loads(m["steps"]),
+                    source=m["source"],
+                    impact=summarize(latest.get(m["id"], {})),
                 )
             entries.append(card)
         return entries
@@ -400,10 +437,23 @@ def network(app, registry, auth):
             return {"id": mid, "author": who, "fingerprint": fp, "pushed": 0}
 
     @app.get("/v2/{view}")
-    def read(view: Literal["discover", "inbox"], s=Depends(session)):
+    def read(
+        view: Literal["discover", "inbox"],
+        request: HTTPRequest,
+        response: Response,
+        s=Depends(session),
+    ):
         db, who = s
         with db:
             db.execute("BEGIN")
+            if view == "discover":
+                # All catalog mutations append a journal event in the same transaction.
+                head = db.execute("SELECT seal FROM journal ORDER BY seq DESC LIMIT 1").fetchone()
+                if head:
+                    tag = '"' + digest(encode(["catalog-2", who, head[0]])) + '"'
+                    if request.headers.get("if-none-match") == tag:
+                        return Response(status_code=304, headers={"ETag": tag})
+                    response.headers["ETag"] = tag
             return cards(db, who, view == "inbox")
 
     @app.post("/v2/{mid}/receive")

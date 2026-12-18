@@ -2,12 +2,13 @@
 
 import os
 import re
+from copy import deepcopy
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 
-from .learning import checked, hashed, paired_feedback, recommend, validate
+from .learning import build_index, checked, hashed, paired_feedback, rank_index, validate
 
 
 def ident(value):
@@ -43,6 +44,7 @@ class Client:
             trust_env=False,
             follow_redirects=False,
         )
+        self._catalog = (None, None)
 
     @classmethod
     def from_env(cls):
@@ -89,7 +91,14 @@ class Client:
 
     def search(self, query):
         """Rank on this device. Searching alone creates no receipt."""
-        return [dict(r, match=score) for r, score in recommend(query, self.discover(), self.me())]
+        tag, index = self._catalog
+        headers = {"If-None-Match": tag} if tag else {}
+        response = self.http.get("discover", headers=headers)
+        if response.status_code != 304 or not tag:
+            response.raise_for_status()
+            index = build_index(response.json(), self.me())
+            self._catalog = (response.headers.get("etag"), index)
+        return [dict(deepcopy(r), match=score) for r, score in rank_index(query, index)]
 
     def receive(self, mid):
         return self._request(ident(mid) + "/receive", {})

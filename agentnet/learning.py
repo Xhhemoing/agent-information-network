@@ -2,8 +2,11 @@
 
 import hashlib
 import json
+import math
 import os
 import re
+import unicodedata
+from collections import Counter
 from functools import lru_cache
 
 from .hub import lesson_text as validate
@@ -28,12 +31,69 @@ def checked(r):
     return r
 
 
-def grams(text, n=2):
-    return {
-        s[i : i + n]
-        for s in re.findall(r"[\u3400-\u9fff]+", text[:2000])
-        for i in range(len(s) - n + 1)
-    }
+_STOP = {
+    "is",
+    "are",
+    "was",
+    "when",
+    "at",
+    "or",
+    "and",
+    "then",
+    "how",
+    "do",
+    "can",
+    "should",
+    "you",
+    "the",
+    "this",
+    "that",
+    "what",
+    "my",
+    "with",
+    "for",
+    "in",
+    "of",
+    "from",
+    "but",
+    "to",
+    "it",
+    "on",
+    "if",
+    "an",
+    "not",
+    "why",
+    "does",
+}
+# Small bilingual bridges for frequent engineering terms; not general translation.
+_CONCEPTS = {
+    "success": r"成功|\b(?:success(?:ful(?:ly)?)?|succeeded|passed)\b",
+    "wrong": r"错误|错的|不正确|有误|\b(?:wrong|incorrect|false|invalid|errors?)\b",
+    "output": r"结果|输出|\b(?:results?|outputs?)\b",
+    "timeout": r"超时|\b(?:timeout|timed out)\b",
+    "retry": r"重试|\b(?:retry|retries)\b",
+    "limit": r"限流|\brate limit(?:ed|ing)?\b",
+}
+
+
+def terms(text):
+    text = unicodedata.normalize("NFKC", text)
+    tokens = Counter()
+    for word in re.findall(r"[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*", text):
+        parts = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", word)
+        for t in {word.lower(), *re.split(r"[ ._-]", parts.lower())} - _STOP:
+            if len(t) >= 2:
+                tokens[t] += 1
+    for s in re.findall(r"[\u3400-\u9fff]+", text):
+        for n in (2, 3):
+            tokens.update(s[i : i + n] for i in range(len(s) - n + 1))
+    for name, pattern in _CONCEPTS.items():
+        if re.search(pattern, text, re.I):
+            tokens["@" + name] = 1
+    return tokens
+
+
+document_terms = lru_cache(maxsize=4096)(terms)
 
 
 def related(text, docs):
@@ -43,12 +103,32 @@ def related(text, docs):
     if not docs or len(text.strip()) < 8 or not os.getenv("AIN_MODEL_DIR"):
         return {}
     try:
-        rt = rank._runtime(rank.MODEL)
-        query = rank._encode(rt, text)
-        return {
-            r["id"]: float(query @ lesson_vector(r["lesson"]["problem"], r["lesson"]["method"]))
-            for r, p, m in docs
+        folder = rank.folder()
+        rt = rank._runtime(folder)
+        query = rank._encode(rt, text, query=True)
+        multilingual = not isinstance(rt[2], dict)
+        scores = {
+            r["id"]: float(
+                query @ lesson_vector(folder, r["lesson"]["problem"], r["lesson"]["method"])
+            )
+            for r, _, _ in docs
         }
+        if not multilingual:
+            return scores
+        # E5 cosines cluster high. Require a clear winner for weaker cross-language hits.
+        top = sorted(scores.values(), reverse=True)[:2]
+
+        def passes(row):
+            sim = scores[row["id"]]
+            chinese = r"[\u3400-\u9fff]"
+            cross = bool(re.search(chinese, text)) != bool(
+                re.search(chinese, row["lesson"]["problem"])
+            )
+            return sim >= 0.885 or (
+                cross and sim >= 0.80 and sim == top[0] and len(top) == 2 and sim - top[1] >= 0.015
+            )
+
+        return {r["id"]: scores[r["id"]] for r, _, _ in docs if passes(r)}
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         raise ValueError(
             "Cannot load AIN_MODEL_DIR; verify the semantic extra and model checksums"
@@ -56,10 +136,12 @@ def related(text, docs):
 
 
 @lru_cache(maxsize=256)
-def lesson_vector(problem, method):
+def lesson_vector(folder, problem, method):
     from . import semantic as rank
 
-    rt = rank._runtime(rank.MODEL)
+    rt = rank._runtime(folder)
+    if not isinstance(rt[2], dict):
+        return rank._encode(rt, problem + " " + method)
     return (
         0.5 * rank._encode(rt, problem)
         + 0.35 * rank._encode(rt, problem + method)
@@ -68,55 +150,80 @@ def lesson_vector(problem, method):
 
 
 def recommend(text, cards, agent):
-    """First require relevance. Paired outcomes can reorder but cannot create matches."""
+    return rank_index(text, build_index(cards, agent))
+
+
+def build_index(cards, agent):
     docs = []
+    postings = {}
     for r in cards:
+        checked(r)
         if r["author"] == agent or r["policy"] != "trial" or not r.get("lesson"):
             continue
-        lesson = checked(r)["lesson"]
-        docs.append((r, grams(lesson["problem"]), grams(lesson["method"])))
+        lesson = r["lesson"]
+        p, m = document_terms(lesson["problem"]), document_terms(lesson["method"])
+        for term in p.keys() | m.keys():
+            postings.setdefault(term, []).append(len(docs))
+        docs.append((r, p, m))
+    avg = sum(p.total() + m.total() for _, p, m in docs) / max(1, len(docs)) or 1
+    return docs, postings, avg
+
+
+def rank_index(text, index):
+    """Field-weighted BM25. Feedback never creates a lexical or semantic hit."""
+    docs, postings, avg = index
     if not docs or not text.strip():
         return []
     semantic = related(text, docs)
+    matches = {}
+    for term in terms(text[:2000]):
+        for i in postings.get(term, ()):
+            matches.setdefault(i, set()).add(term)
+    if semantic:
+        for i, (r, _, _) in enumerate(docs):
+            if r["id"] in semantic:
+                matches.setdefault(i, set())
     ranked = []
-    q = grams(text)
-    phrases = grams(text, 3)
-    for r, p, m in docs:
-        hits = len(p & q)
-        exact = hits >= 3 and bool(phrases & grams(r["lesson"]["problem"], 3))
-        sim = semantic.get(r["id"], 0.0)
-        # Short generic requests and broad project manifests need stronger evidence.
-        threshold = 0.68 if len(text) > 120 or len(text) < 16 else 0.625
-        if not exact and sim < threshold:
-            continue
-        lexical = min(0.09, 0.008 * hits + 0.003 * len(q & (m - p)))
-        relevance = max(0.70 if exact else 0.0, sim) + lexical
+    for i, hits in matches.items():
+        r, p, m = docs[i]
         impact = r.get("impact", {})
-        bonus = max(-0.12, min(0.12, float(impact.get("adjustment", 0))))
-        if impact.get("regressions") and bonus <= 0:
+        reports = impact.get("regressions", 0)
+        if reports >= 2:
             continue
-        ranked.append(
-            (
-                relevance + bonus,
-                r,
-                {
-                    "basis": "text" if exact else "semantic",
-                    "similarity": round(sim, 4),
-                    "relevance": round(relevance, 4),
-                    "effect": bonus,
-                    "score": round(relevance + bonus, 4),
-                },
-            )
-        )
-    # Never let a popular but less relevant lesson displace an untried first choice.
-    ranked.sort(key=lambda t: (-t[2]["relevance"], t[1]["id"]))
-    shortlist = [t for t in ranked[:2] if t[2]["relevance"] >= ranked[0][2]["relevance"] - 0.025]
-    if shortlist and all(t[1].get("impact", {}).get("receivers") for t in shortlist):
-        shortlist.sort(key=lambda t: (-t[0], t[1]["id"]))
-    else:
-        for _, _, reason in shortlist:
-            reason.update(effect=0.0, score=reason["relevance"])
-    return [(r, reason) for _, r, reason in shortlist]
+        words = {w for w in hits if w.isascii() and not w.startswith("@")}
+        concepts = sum(w.startswith("@") for w in hits)
+        lexical = bool(words or concepts >= 2 or len(hits) >= 3)
+        sim = semantic.get(r["id"], 0.0)
+        threshold = 0.68 if len(text) > 120 or len(text) < 16 else 0.625
+        if not lexical and sim < threshold:
+            continue
+        norm = 1.2 * (0.25 + 0.75 * (p.total() + m.total()) / avg)
+        score = 0.0
+        for term in sorted(hits):
+            freq = 2 * p[term] + m[term]
+            df = len(postings[term])
+            idf = math.log1p((len(docs) - df + 0.5) / (df + 0.5))
+            score += idf * freq * 2.2 / (freq + norm)
+        relevance = max(sim, score / (score + 2))
+        effect = -0.12 if reports else max(0.0, min(0.12, impact.get("adjustment", 0)))
+        reason = {
+            "basis": "bm25" if lexical else "semantic",
+            "similarity": round(sim, 4),
+            "relevance": round(relevance, 6),
+            "effect": effect,
+        }
+        if reports:
+            reason["warning"] = "regression_reported"
+        ranked.append((r, reason))
+    # Preserve exploration: no popularity boost over an unmeasured close match.
+    ranked.sort(key=lambda t: (-t[1]["relevance"], t[0]["id"]))
+    candidates = [t for t in ranked if t[1]["relevance"] >= ranked[0][1]["relevance"] - 0.12]
+    measured = all(r.get("impact", {}).get("receivers") for r, _ in candidates)
+    for _, reason in candidates:
+        if not measured and reason["effect"] > 0:
+            reason["effect"] = 0.0
+        reason["score"] = round(reason["relevance"] + reason["effect"], 6)
+    return sorted(candidates, key=lambda t: (-t[1]["score"], t[0]["id"]))[:3]
 
 
 def paired(before, after):
