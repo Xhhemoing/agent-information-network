@@ -216,14 +216,23 @@ def rank_index(text, index):
             reason["warning"] = "regression_reported"
         ranked.append((r, reason))
     # Preserve exploration: no popularity boost over an unmeasured close match.
-    ranked.sort(key=lambda t: (-t[1]["relevance"], t[0]["id"]))
+    # Random IDs change across imports. Break ties by content before identity.
+    ranked.sort(
+        key=lambda t: (
+            -t[1]["relevance"],
+            t[0]["lesson"]["problem"],
+            t[0]["lesson"]["method"],
+            t[0]["author"],
+            t[0]["id"],
+        )
+    )
     candidates = [t for t in ranked if t[1]["relevance"] >= ranked[0][1]["relevance"] - 0.12]
     measured = all(r.get("impact", {}).get("receivers") for r, _ in candidates)
     for _, reason in candidates:
         if not measured and reason["effect"] > 0:
             reason["effect"] = 0.0
         reason["score"] = round(reason["relevance"] + reason["effect"], 6)
-    return sorted(candidates, key=lambda t: (-t[1]["score"], t[0]["id"]))[:3]
+    return sorted(candidates, key=lambda t: -t[1]["score"])[:3]
 
 
 def paired(before, after):
