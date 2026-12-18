@@ -1,0 +1,42 @@
+{
+  "before": [
+    {
+      "input": "de5f2cbf4c10a0d146f2a671aac363e8640fefc469ad42ac25364f19e4bc194f",
+      "flag": true,
+      "expected": true,
+      "actual": true
+    },
+    {
+      "input": "38e452b56a63d9b5f397354cbd207b0e548ef8e4f49729a6f6dd8d6a9a57ab23",
+      "flag": true,
+      "expected": true,
+      "actual": true
+    },
+    {
+      "input": "4b62d186290abd5651b6ca8a99670b9e820692e11ed5ff8b5e786d6c59475917",
+      "flag": true,
+      "expected": false,
+      "actual": true
+    }
+  ],
+  "after": [
+    {
+      "input": "4b62d186290abd5651b6ca8a99670b9e820692e11ed5ff8b5e786d6c59475917",
+      "flag": true,
+      "expected": false,
+      "actual": false
+    },
+    {
+      "input": "38e452b56a63d9b5f397354cbd207b0e548ef8e4f49729a6f6dd8d6a9a57ab23",
+      "flag": true,
+      "expected": true,
+      "actual": true
+    },
+    {
+      "input": "de5f2cbf4c10a0d146f2a671aac363e8640fefc469ad42ac25364f19e4bc194f",
+      "flag": true,
+      "expected": true,
+      "actual": true
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+[Unit]
+Description=Agent Information Network
+After=network.target
+
+[Service]
+User=ain
+Group=ain
+WorkingDirectory=/opt/ain
+StateDirectory=ain
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/ain/.venv/bin/ain serve --data /var/lib/ain
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
