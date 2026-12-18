@@ -69,7 +69,7 @@ def create_app(root):
 
     @app.get("/health")
     def health():
-        return {"status": "ready", "protocol": "v2", "version": "0.3.0"}
+        return {"status": "ready", "protocol": "v2", "version": "0.3.1"}
 
     @app.middleware("http")
     async def private(request, call_next):

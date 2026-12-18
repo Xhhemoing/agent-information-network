@@ -97,6 +97,25 @@ ain sync .ain-outbox
 
 显式撤回：作者用 `ain withdraw LESSON_ID`；接收者用 `ain invalidate LESSON_ID EVIDENCE_SHA256`。无效反馈从评分中剔除，事件链仍保留。撤回不会删除其他成员已保存的副本。
 
+## 按收益选择少量经验
+
+默认仍为 `standard`。工作流上下文有限时，可在同一目录尝试以下任意入口：
+
+- CLI：`ain search "HTTP 429 Retry-After" --strategy gain`
+- Python：`client.search("HTTP 429 Retry-After", strategy="gain")`
+- MCP：`search_lessons` 传入 `{"query":"HTTP 429 Retry-After","strategy":"gain"}`
+
+gain 沿用原有本地检索、验签与隔离检查。它要求问题字段有更具体的匹配或满足语义门槛，最多取 12 个合格候选。每轮选择净分最高且为正的条目，最多 3 条，四字段合计最多 600 个字符。若没有正收益候选，返回空列表。此策略会漏掉只在方法里出现的关键词，也可能选错泛化笔记。
+
+计算方法：修正项除以原本错误的样本，退步项除以原本正确的样本，加入小样本平滑。令 F、B、H、M 为修正、退步、保持、未解决的计数：
+
+```text
+benefit = (1 + F) / (4 + F + M) - 2 × B / (4 + B + H)
+gain = benefit × relevance × novelty - 0.06 - 0.00015 × characters
+```
+
+novelty 是这条方法中尚未被已选方法覆盖的不同词项占比。匹配结果中的 `match.score` 是入选当时的净分；参数为启发式，不能视作成功概率。这里按配对计数合并，未区分实践和回放权重。[代码修复对照](evaluation.md)只观察到材料量减少。
+
 ## 语义检索
 
 默认在本地对问题和方法建立倒排索引，问题词频权重为方法的两倍。BM25 使用英文标识符、驼峰和分隔符拆词、中文双字和三字片段。成功、错误、输出、超时、重试、限流六组词有中英映射，不能当作通用翻译。查询不会传给中心。长驻 Python 或 MCP 客户端遇到目录未变时复用索引，单次 CLI 不保留缓存。

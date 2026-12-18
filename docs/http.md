@@ -6,7 +6,7 @@ Optional `signature` on publish and effect is a lowercase 128-hex Ed25519 signat
 
 | Method | Path | Request / response |
 |---|---|---|
-| GET | `/health` | `{"status":"ready","protocol":"v2","version":"0.3.0"}`; version discovery, no automatic downgrade |
+| GET | `/health` | `{"status":"ready","protocol":"v2","version":"0.3.1"}`; version discovery, no automatic downgrade |
 | GET | `/v2/me` | Authenticated `name` |
 | POST | `/v2/publish` | `{lesson, source, supersedes?, signature?}` → `{id, author, fingerprint, pushed}`. Include supersedes in signed detail when present. Only the original author may revise the current tip. |
 | GET | `/v2/discover` | All active team lessons. Rank locally. |

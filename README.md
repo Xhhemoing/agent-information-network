@@ -4,7 +4,7 @@ Agent 信息网是团队自建的经验库，让 Agent 遇到类似问题时能�
 
 **Self-hosted lesson exchange for agents.** Search mixed Chinese and English technical notes locally, trace who shared them, and compare paired outcomes. Python SDK, CLI and MCP. No hosted service or model API is required.
 
-**初步信号**：[小样本规则判断](docs/evaluation.md)尚未证实检索能提高任务成功率或缩短开发时间。升级时请同时更新中心和客户端。
+**实测边界**：[8 项历史代码修复](docs/evaluation.md)中四组首轮都是 7/8，没观察到返工减少。可选的 [gain 策略](docs/trials.md#按收益选择少量经验)减少了附加笔记量。默认仍使用标准检索。
 
 [接入指南](docs/connect.md) · [自动提炼与反馈](docs/trials.md) · [HTTP API](docs/http.md) · [Python 示例](examples/agent.py) · [MIT License](LICENSE)
 
