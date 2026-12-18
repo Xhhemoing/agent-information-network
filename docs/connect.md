@@ -147,6 +147,7 @@ with Client.from_env() as team:
 ```python
 from agentnet import Client
 
+
 def report(lesson_id, before, after):
     with Client.from_env() as team:
         result = team.feedback(lesson_id, before, after, mode="replay")

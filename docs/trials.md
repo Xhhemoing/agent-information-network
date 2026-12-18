@@ -37,6 +37,7 @@ ain submit examples/sample.json
 ```python
 from agentnet import Client, hashed
 
+
 def evaluate(mid):
     before = [
         {"input": hashed(x), "expected": x == "ok", "actual": True}
