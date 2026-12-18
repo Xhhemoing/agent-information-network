@@ -1,6 +1,7 @@
 import json
 import sqlite3
 from contextlib import ExitStack
+from pathlib import Path
 
 import httpx
 import pytest
@@ -9,7 +10,7 @@ from agentnet import Client, hashed
 from agentnet.demo import loopback, observations
 from agentnet.hub import create_app, provision
 from agentnet.learning import recommend
-from agentnet.trials import extract, sync
+from agentnet.trials import apply_trial, draft, extract, load, sync
 
 
 @pytest.fixture
@@ -212,3 +213,26 @@ def test_search_revalidation_and_technical_text(team):
             {"lesson": dict(lesson, method="authorization: example only"), "source": hashed("b")},
         )
     assert err.value.response.status_code == 422
+
+
+def test_draft_is_bound_to_trial_and_measured_counts(team):
+    a, b, _ = team
+    doc = load(Path(__file__).parents[1] / "examples" / "retry.json")
+
+    def generate(prompt):
+        assert set(prompt) == {"instruction", "context", "evidence"}
+        return {
+            "problem": "HTTP 429 响应后立即重试使请求过于频繁。",
+            "method": "先按 Retry-After 的秒数等待再重试。",
+            "evidence": prompt["evidence"],
+            "limit": "合成样本没有覆盖日期格式的等待时间。",
+        }
+
+    preview = draft(doc, generate)
+    with pytest.raises(ValueError):
+        draft(doc, lambda p: dict(generate(p), evidence="fixed=3, broken=0, held=0, missed=0"))
+    with pytest.raises(ValueError):
+        apply_trial(a, dict(doc, context="another batch of unrelated trials"), preview=preview)
+    assert not b.discover()
+    mid = apply_trial(a, doc, preview=preview)["id"]
+    assert b.search("Retry-After")[0]["id"] == mid

@@ -61,7 +61,43 @@ def extract(doc):
     return lesson
 
 
-def apply_trial(client, doc):
+def draft_request(doc):
+    """Only share an explicitly authored context and locally computed totals."""
+    from .hub import _permitted
+
+    context = doc["context"]
+    if not isinstance(context, str) or not 12 <= len(context) <= 300:
+        raise ValueError("supply a short, sanitized context")
+    _permitted(context)
+    stats = paired(doc["before"], doc["after"])
+    evidence = ", ".join(f"{key}={value}" for key, value in stats.items())
+    return {
+        "instruction": "根据 context 提炼一条可复验的经验。只返回 JSON 对象，键为 problem, method, evidence, limit。每项 12 至 300 字，evidence 必须逐字复制。不要推断未测试的结论。",
+        "context": context,
+        "evidence": evidence,
+    }
+
+
+def draft(doc, generate):
+    request = draft_request(doc)
+    lesson = validate(generate(dict(request)))
+    if lesson["evidence"] != request["evidence"]:
+        raise ValueError("model changed measured outcomes")
+    return {"trial": hashed(doc), "lesson": lesson}
+
+
+def reviewed(doc, preview):
+    if preview["trial"] != hashed(doc):
+        raise ValueError("draft belongs to another trial")
+    return draft(doc, lambda _: preview["lesson"])["lesson"]
+
+
+def apply_trial(client, doc, *, preview=None):
+    if preview is not None:
+        if "id" in doc or "lesson" in doc:
+            raise ValueError("expected an unpublished trial")
+        lesson = reviewed(doc, preview)
+        return client.publish(lesson, hashed([doc["before"], doc["after"]]))
     if "id" in doc:
         return client.feedback(
             doc["id"], doc["before"], doc["after"], mode=doc.get("mode", "replay")

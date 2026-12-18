@@ -11,7 +11,22 @@ import httpx
 
 from .client import Client
 from .hub import create_app, provision
-from .trials import apply_trial, extract, load, sync
+from .trials import apply_trial, draft, draft_request, extract, load, sync
+
+
+def local_completion(request, model, port):
+    with httpx.Client(timeout=120, trust_env=False, follow_redirects=False) as http:
+        response = http.post(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            json={
+                "model": model,
+                "temperature": 0,
+                "response_format": {"type": "json_object"},
+                "messages": [{"role": "user", "content": json.dumps(request, ensure_ascii=False)}],
+            },
+        )
+        response.raise_for_status()
+        return json.loads(response.json()["choices"][0]["message"]["content"])
 
 
 def account(args):
@@ -61,7 +76,14 @@ def run(args):
 
         return serve()
     if cmd == "extract":
-        return extract(load(args.file))
+        doc = load(args.file)
+        if args.prompt:
+            return draft_request(doc)
+        if args.model:
+            return draft(doc, lambda request: local_completion(request, args.model, args.port))
+        if args.response:
+            return draft(doc, lambda _: load(args.response))
+        return extract(doc)
     with Client.from_env() as c:
         if cmd in ("me", "inbox", "discover", "updates"):
             return getattr(c, cmd)()
@@ -70,7 +92,7 @@ def run(args):
         if cmd == "search":
             return c.search(args.query)
         if cmd == "submit":
-            return apply_trial(c, load(args.file))
+            return apply_trial(c, load(args.file), preview=load(args.draft) if args.draft else None)
         if cmd == "sync":
             return sync(c, args.directory)
         if cmd == "forward":
@@ -113,8 +135,20 @@ def main():
             p.add_argument("recipient")
         if name == "invalidate":
             p.add_argument("evidence")
-    for name in ("extract", "submit"):
-        sub.add_parser(name).add_argument("file", type=Path)
+    extract_parser = sub.add_parser("extract")
+    extract_parser.add_argument("file", type=Path)
+    generator = extract_parser.add_mutually_exclusive_group()
+    generator.add_argument("--model", help="model hosted by a loopback chat completions server")
+    generator.add_argument("--prompt", action="store_true", help="preview the model request")
+    generator.add_argument(
+        "--response", type=Path, help="validate a model response from a JSON file"
+    )
+    extract_parser.add_argument("--port", type=int, default=11434)
+    submit = sub.add_parser("submit")
+    submit.add_argument("file", type=Path)
+    submit.add_argument(
+        "--draft", type=Path, help="publish this reviewed draft against the original trial"
+    )
     sub.add_parser("search").add_argument("query")
     sub.add_parser("sync").add_argument("directory", type=Path)
     try:
