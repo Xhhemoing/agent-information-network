@@ -236,3 +236,32 @@ def test_draft_is_bound_to_trial_and_measured_counts(team):
     assert not b.discover()
     mid = apply_trial(a, doc, preview=preview)["id"]
     assert b.search("Retry-After")[0]["id"] == mid
+
+
+def test_pinned_signatures_survive_transport_but_reject_resealed_edits(team):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    a, b, c = team
+    c.trusted_keys = {}
+    for name, client in [("source", a), ("reader", b)]:
+        key = Ed25519PrivateKey.generate()
+        client.signing_key = key.private_bytes_raw()
+        c.trusted_keys[name] = key.public_key().public_bytes_raw().hex()
+    lesson = extract(observations())
+    mid = a.publish(lesson, hashed("trial"))["id"]
+    b.receive(mid)
+    b.feedback(mid, *scores())
+    assert c.search(lesson["problem"])[0]["id"] == mid
+    trace = c.trace(mid)
+    assert trace["signatures_verified"]
+    event = trace["events"][-1]
+    event["detail"]["fixed"] += 1
+    event["seal"] = trace["head"] = hashed(
+        [mid, event["actor"], event["kind"], event["detail"], event["timestamp"], event["previous"]]
+    )
+    c._request = lambda path: trace
+    with pytest.raises(ValueError, match="invalid event signature"):
+        c.trace(mid)
+    del c.trusted_keys["source"]
+    with pytest.raises(ValueError, match="unpinned"):
+        c.trace(mid)

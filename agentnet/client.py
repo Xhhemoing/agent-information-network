@@ -1,5 +1,6 @@
 """Synchronous client for a single team identity."""
 
+import json
 import os
 import re
 from copy import deepcopy
@@ -17,8 +18,34 @@ def ident(value):
     return value
 
 
+def signed_bytes(actor, kind, mid, detail):
+    # A publication has no server ID until after signing. The fingerprint binds its content.
+    scope = mid if kind == "effect" else None
+    return bytes.fromhex(hashed(["ain-ed25519-v1", actor, kind, scope, detail]))
+
+
+def verify_events(events, keys):
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    for event in events:
+        kind = event["kind"]
+        if kind not in ("publish", "effect"):
+            continue
+        actor = event["actor"]
+        detail = dict(event["detail"])
+        signature = detail.pop("signature", None)
+        if not signature or actor not in keys:
+            raise ValueError("missing signature or unpinned account")
+        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(keys[actor]))
+        try:
+            key.verify(bytes.fromhex(signature), signed_bytes(actor, kind, event["method"], detail))
+        except InvalidSignature as exc:
+            raise ValueError("invalid event signature") from exc
+
+
 class Client:
-    def __init__(self, url, token, *, transport=None):
+    def __init__(self, url, token, *, transport=None, signing_key=None, trusted_keys=None):
         parts = urlsplit(url)
         if (
             not parts.hostname
@@ -45,15 +72,24 @@ class Client:
             follow_redirects=False,
         )
         self._catalog = (None, None)
+        self.signing_key = signing_key
+        self.trusted_keys = trusted_keys
 
     @classmethod
     def from_env(cls):
         path = os.getenv("AIN_TOKEN_FILE")
         if not path:
             raise ValueError("set AIN_TOKEN_FILE to your account file")
+        private = os.getenv("AIN_SIGNING_KEY_FILE")
+        trusted = os.getenv("AIN_TRUST_FILE")
+        keys = json.loads(Path(trusted).expanduser().read_text("utf-8-sig")) if trusted else None
+        if trusted and not isinstance(keys, dict):
+            raise ValueError("expected a map of accounts to pinned keys")
         return cls(
             os.environ.get("AIN_URL", "http://127.0.0.1:8765"),
             Path(path).expanduser().read_text("ascii"),
+            signing_key=Path(private).expanduser().read_bytes() if private else None,
+            trusted_keys=keys,
         )
 
     def __enter__(self):
@@ -70,12 +106,23 @@ class Client:
     def me(self):
         return self._request("me")["name"]
 
+    def _sign(self, actor, kind, mid, detail):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        key = Ed25519PrivateKey.from_private_bytes(self.signing_key)
+        return key.sign(signed_bytes(actor, kind, mid, detail)).hex()
+
     def publish(self, lesson, source):
         """source must be an opaque SHA-256 commitment, never the raw document."""
         if not re.fullmatch("[a-f0-9]{64}", source):
             raise ValueError("invalid source digest")
         lesson = validate(lesson)
-        r = self._request("publish", {"lesson": lesson, "source": source})
+        body = {"lesson": lesson, "source": source}
+        if self.signing_key is not None:
+            actor = self.me()
+            detail = {"source": source, "fingerprint": hashed([actor, source, lesson])}
+            body["signature"] = self._sign(actor, "publish", None, detail)
+        r = self._request("publish", body)
         if r["fingerprint"] != hashed([r["author"], source, lesson]):
             raise ValueError("publication mismatch")
         return r
@@ -98,7 +145,13 @@ class Client:
             response.raise_for_status()
             index = build_index(response.json(), self.me())
             self._catalog = (response.headers.get("etag"), index)
-        return [dict(deepcopy(r), match=score) for r, score in rank_index(query, index)]
+        results = [dict(deepcopy(r), match=score) for r, score in rank_index(query, index)]
+        if self.trusted_keys is not None:
+            for hit in results:
+                trace = self.trace(hit["id"])
+                if trace["fingerprint"] != hit["fingerprint"] or trace["author"] != hit["author"]:
+                    raise ValueError("search result differs from signed origin")
+        return results
 
     def receive(self, mid):
         return self._request(ident(mid) + "/receive", {})
@@ -116,7 +169,10 @@ class Client:
         )
         if not item:
             raise ValueError("receive this active lesson first")
-        body = paired_feedback(item, self.me(), item["source"], mode, before, after)
+        actor = self.me()
+        body = paired_feedback(item, actor, item["source"], mode, before, after)
+        if self.signing_key is not None:
+            body["signature"] = self._sign(actor, "effect", mid, body)
         result = self._request(mid + "/effect", body)
         if result["evidence"] != body["evidence"]:
             raise ValueError("effect mismatch")
@@ -137,9 +193,13 @@ class Client:
             prev = seal
         if (
             not prev
+            or t["events"][0]["kind"] != "publish"
             or prev != t["head"]
             or t["events"][0]["actor"] != t["author"]
             or t["events"][0]["detail"]["fingerprint"] != t["fingerprint"]
         ):
             raise ValueError("origin mismatch")
+        if self.trusted_keys is not None:
+            verify_events(t["events"], self.trusted_keys)
+            t["signatures_verified"] = True
         return t

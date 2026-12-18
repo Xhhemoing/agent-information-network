@@ -141,6 +141,7 @@ def lesson_text(data):
 
 
 class Publication(Request):
+    signature: str | None = Field(default=None, pattern="^[0-9a-f]{128}$")
     lesson: dict[str, str]
     source: str = Field(pattern="^[0-9a-f]{64}$")
 
@@ -150,6 +151,7 @@ class Relay(Request):
 
 
 class Effect(Request):
+    signature: str | None = Field(default=None, pattern="^[0-9a-f]{128}$")
     fingerprint: str = Field(pattern="^[0-9a-f]{64}$")
     delivery: str = Field(pattern="^[0-9a-f]{32}$")
     evidence: str = Field(pattern="^[0-9a-f]{64}$")
@@ -323,7 +325,7 @@ def network(app, registry, auth):
                 value.held + value.broken
             ):
                 raise HTTPException(422, "missing paired control")
-            data = value.model_dump()
+            data = value.model_dump(exclude_none=True)
             old = db.execute(
                 """SELECT j.detail,e.revoked FROM effects e JOIN journal j ON j.seq=e.seq
                 WHERE e.method=? AND e.reviewer=? AND e.evidence=?""",
@@ -422,16 +424,24 @@ def network(app, registry, auth):
         with db:
             db.execute("BEGIN IMMEDIATE")
             fp = digest(encode([who, item.source, item.lesson]))
+            detail = {"fingerprint": fp, "source": item.source}
+            if item.signature:
+                detail["signature"] = item.signature
             existing = db.execute("SELECT id FROM methods WHERE fingerprint=?", (fp,)).fetchone()
             if existing:
                 m = find(db, existing[0])
+                prior = db.execute(
+                    "SELECT detail FROM journal WHERE method=? AND kind='publish'", (m["id"],)
+                ).fetchone()
+                if not prior or json.loads(prior[0]) != detail:
+                    raise HTTPException(409, "publication signature differs")
                 return {"id": m["id"], "author": who, "fingerprint": fp, "pushed": 0}
             mid = secrets.token_hex(16)
             db.execute(
                 "INSERT INTO methods VALUES(?,?,?,?,?,?,0)",
                 (mid, who, item.source, encode(item.lesson), fp, time.time_ns() // 1000000),
             )
-            audit(db, mid, who, "publish", {"fingerprint": fp, "source": item.source})
+            audit(db, mid, who, "publish", detail)
             m = find(db, mid)
 
             return {"id": mid, "author": who, "fingerprint": fp, "pushed": 0}

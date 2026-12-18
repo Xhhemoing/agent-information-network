@@ -45,6 +45,15 @@ def account(args):
 
 def run(args):
     cmd = args.command
+    if cmd == "keygen":
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        key = Ed25519PrivateKey.generate()
+        args.out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(key.private_bytes_raw())
+        return {"public_key": key.public_key().public_bytes_raw().hex()}
     if cmd == "model":
         from .semantic import fetch
 
@@ -106,6 +115,7 @@ def main():
         prog="ain", description="Exchange evidence-backed lessons with your agents."
     )
     sub = ap.add_subparsers(dest="command", required=True)
+    sub.add_parser("keygen").add_argument("--out", type=Path, required=True)
     models = sub.add_parser("model").add_subparsers(required=True)
     models.add_parser("fetch").add_argument(
         "--directory", type=Path, default=Path("~/.cache/ain/e5-small")
