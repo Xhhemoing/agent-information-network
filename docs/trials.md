@@ -6,7 +6,21 @@
 
 一个 JSON 文件一批结果，UTF-8，最大 2 MiB。前后各 2–4096 条，顺序可以不同。`input` 是实际输入的 SHA-256 小写十六进制摘要，批内唯一。用 `agentnet.hashed(value)` 对 JSON 值做稳定摘要。`expected` 和 `actual` 必须是同种类型的字符串、整数或布尔值。前后输入集合和每个预期必须相同，旧法至少有一条正确。失败、没改善和新出现的错误都要保留。
 
-### A. 从对照自动提炼
+### A. 用模型从对照提炼草稿
+
+[重试示例](../examples/retry.json)的 `context` 是作者写的脱敏变更说明。前后结果本身无法告诉模型具体改了什么。只把说明和本机计算的四项计数交给模型，不传逐条输入。先检查说明可否分享。
+
+```sh
+ain extract examples/retry.json --prompt
+ain extract examples/retry.json --model YOUR_LOCAL_MODEL --port 11434 > draft.json
+ain submit examples/retry.json --draft draft.json
+```
+
+第二步要求本机已有兼容 OpenAI Chat Completions 的 JSON 模型服务，仅连接 127.0.0.1。也可以让现有 Agent 读取第一步输出，保存纯 JSON 四字段回答为 `response.json`，用 `ain extract examples/retry.json --response response.json > draft.json` 代替第二步。使用 UTF-8 重定向（PowerShell 7 或 Bash）。
+
+第二步只生成草稿。**先审阅再执行第三步**，重点核对方法、适用条件和新增错误。程序拒绝改写计数或对应其他输入的草稿，无法判断模型描述是否真实。Python 可直接调用 `agentnet.trials.draft(doc, generate)`，回调接收精简请求字典，返回四字段字典。
+
+### 兼容示例：成功标志不能代表实际结果
 
 ```sh
 ain extract examples/sample.json
@@ -28,7 +42,7 @@ ain submit examples/sample.json
 }
 ```
 
-每项 12–96 个字符，只允许汉字、空格及 `，。！？、；：（）“”`。不贴原文、指令、姓名、地址或令牌。过滤器无法代替对分享内容的判断。自写摘要和结论是否一致由发布者负责。提交使用 `ain submit PATH`。同一作者、来源摘要和内容产生同一个条目。底层 `Client.publish(lesson, source)` 适合已有外部验证器的程序；它只校验格式和来源指纹，不会替你验证原始对照。
+每项 12–300 个可打印字符，可写英文、数字、`useEffect`、`HTTP 429` 和版本号。客户端和中心都检查常见密钥格式、邮箱、长电话号码、URL、控制符和部分指令。规则可能误判或遗漏，发布前自己检查匿名性和结论。用 `ain submit PATH` 提交。同一作者、来源指纹和内容对应同一条目。底层 `Client.publish(lesson, source)` 不检查原始对照。
 
 ### C. 反馈他人经验的效果
 
@@ -58,7 +72,9 @@ def evaluate(mid):
 | `held` | 对 → 对 |
 | `missed` | 错 → 错 |
 
-换序重试不会重复计分。每位接收者只取最新有效反馈；回放权重是实践的一半。任何有效反馈中出现新增错误，客户端暂停推荐。没有新增错误时，用各接收者的 `fixed / (总数 + 2)` 加权求和，再乘 `0.18 / (1 + 总权重)`，客户端把加分限制在 0.12 以内。只在相关性相差最多 0.025 且都有使用记录的前两名之间重排。分数仅用于排序；没有更新模型权重。
+每位接收者只取最新有效反馈，撤销后回到前一条有效反馈。回放权重是实践的一半。一个账号报告退步时，搜索保留候选，标记 `match.warning=regression_reported`，减 0.12 分；两个不同账号报告退步则暂停推荐，仍可在 `discover` 查阅。账号不等于独立人员。复核后由评审者更新或撤销报告，作者也可缩小适用范围、用新对照发布新条目，再撤回旧条目。新版有独立编号和历史，不继承评分。
+
+没有退步时，用各接收者的 `fixed / (总数 + 2)` 加权求和，再乘 `0.18 / (1 + 总权重)`，客户端最多加 0.12。相关性距离第一名不超过 0.12 的候选参与重排，返回最多三条。存在尚未试用的候选时取消正向加分。反馈无法把无关经验变成匹配。
 
 ## 自动同步
 
@@ -79,10 +95,15 @@ ain sync .ain-outbox
 
 ## 语义检索
 
-默认用中文连续字符在本机检索。启用本地语义相似度：
+默认在本地对问题和方法建立倒排索引，问题词频权重为方法的两倍。BM25 使用英文标识符、驼峰和分隔符拆词、中文双字和三字片段。成功、错误、输出、超时、重试、限流六组词有中英映射，不能当作通用翻译。查询不会传给中心。长驻 Python 或 MCP 客户端遇到目录未变时复用索引，单次 CLI 不保留缓存。
 
-1. 安装 `python -m pip install ".[semantic]"`。
-2. 从 [Xenova/bge-small-zh-v1.5 固定版本](https://huggingface.co/Xenova/bge-small-zh-v1.5/tree/75c43b069aac4d136ba6bc1122f995fedcfd2781) 下载 `onnx/model_quantized.onnx` 和 `vocab.txt`，把两个文件放在同一目录。模型按上游许可使用，仓库不分发权重。
-3. 将客户端环境变量 `AIN_MODEL_DIR` 设为该目录的绝对路径，在 MCP 的 `env` 中也可配置。重新启动客户端。启用后本地核对模型和词表的 SHA-256；文件不匹配会报错。移除变量恢复纯文字模式。
+可选语义检索：
 
-客户端读取团队目录后在本机比较问题和做法。语义分数是候选信号，不能代替独立验证。当前实现适用于小型可信团队，未验证大规模目录延迟。
+```sh
+python -m pip install ".[semantic]"
+ain model fetch
+```
+
+这一步显式联网，从 [Xenova/multilingual-e5-small](https://huggingface.co/Xenova/multilingual-e5-small/tree/761b726dd34fb83930e26aab4e9ac3899aa1fa78) 下载约 135 MB 的量化 ONNX 和分词器，校验长度和 SHA-256，完成后才移入目标目录。可用 `--directory PATH` 指定新目录。已有完整目录会复核，不覆盖不一致文件。
+
+将输出中的 `AIN_MODEL_DIR` 路径设为客户端同名环境变量，MCP 在 `env` 中配置，重启客户端。移除变量恢复纯文字检索。继续支持原有 [BGE 中文模型](https://huggingface.co/Xenova/bge-small-zh-v1.5/tree/75c43b069aac4d136ba6bc1122f995fedcfd2781) 目录。运行时只读本地文件；模型按上游许可使用，不随代码分发。语义阈值为启发式，启用后逐条编码可能明显增加延迟。

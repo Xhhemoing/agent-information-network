@@ -1,6 +1,8 @@
 # HTTP API · v2
 
-Except for `GET /health`, all endpoints require the header `Authorization: Bearer <token>`. A hub is one trusted team. Use HTTPS off-host. Requests use UTF-8 JSON, explicit Content-Length, no chunked encoding. POST bodies are limited to 1024 bytes (2600 for publish). Use `{}` when receiving. Successful responses use HTTP 200. Disable sharing by starting the hub with `AIN_PAUSE=1` (HTTP 503).
+Except for `GET /health`, all endpoints require the header `Authorization: Bearer <token>`. Use HTTPS off-host. Send UTF-8 JSON with explicit Content-Length, no chunked encoding. POST limit: 1024 bytes (16384 for publish). Use `{}` when receiving. Successful responses use HTTP 200; authenticated discover accepts If-None-Match and may return 304 for an unchanged catalog. Start with `AIN_PAUSE=1` to suspend sharing (503).
+
+Optional `signature` on publish and effect is a lowercase 128-hex Ed25519 signature. Sign the raw SHA-256 digest of canonical JSON `["ain-ed25519-v1", actor, kind, scope, detail]`. For publish, scope is null and detail is {fingerprint, source}; for effect, scope is the lesson ID and detail is the entire unsigned feedback body. Clients pin keys out of band and verify the corresponding trace events. Other events are not signed. See [client setup](connect.md#7-可选签名).
 
 | Method | Path | Request / response |
 |---|---|---|
