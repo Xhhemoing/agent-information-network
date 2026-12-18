@@ -181,7 +181,7 @@ class Client:
             )
         return self._verified[cache_key]
 
-    def search(self, query):
+    def search(self, query, *, strategy="standard"):
         """Rank on this device. Searching alone creates no receipt."""
         tag, index = self._catalog
         headers = {"If-None-Match": tag} if tag else {}
@@ -193,7 +193,8 @@ class Client:
             self._catalog = (response.headers.get("etag"), index)
         verify = self._trusted if self.trusted_keys is not None else None
         return [
-            dict(deepcopy(r), match=score) for r, score in rank_index(query, index, verify=verify)
+            dict(deepcopy(r), match=score)
+            for r, score in rank_index(query, index, verify=verify, strategy=strategy)
         ]
 
     def receive(self, mid):

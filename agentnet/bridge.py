@@ -41,9 +41,9 @@ def serve():
     client = Client.from_env()
 
     @mcp.tool()
-    def search_lessons(query: str) -> list[dict]:
+    def search_lessons(query: str, strategy: str = "standard") -> list[dict]:
         """Rank team lessons locally; no delivery or vote is recorded."""
-        return client.search(query)
+        return client.search(query, strategy=strategy)
 
     @mcp.tool()
     def receive_lesson(lesson_id: str) -> dict:

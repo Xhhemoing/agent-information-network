@@ -44,6 +44,12 @@ def test_stdio_tools(tmp_path, enabled, monkeypatch):
                 "search_lessons", {"query": extract(observations())["problem"]}
             )
             assert not r.isError and mid in str(r.content)
+            if enabled:
+                gain = await session.call_tool(
+                    "search_lessons",
+                    {"query": extract(observations())["problem"], "strategy": "gain"},
+                )
+                assert not gain.isError and mid in str(gain.content) and "gain" in str(gain.content)
             receipt = await session.call_tool("receive_lesson", {"lesson_id": mid})
             assert not receipt.isError and "reader" in str(receipt.content)
             if enabled:

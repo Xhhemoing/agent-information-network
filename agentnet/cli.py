@@ -99,7 +99,7 @@ def run(args):
         if cmd in ("trace", "receive", "withdraw"):
             return getattr(c, cmd)(args.id)
         if cmd == "search":
-            return c.search(args.query)
+            return c.search(args.query, strategy=args.strategy)
         if cmd == "submit":
             return apply_trial(c, load(args.file), preview=load(args.draft) if args.draft else None)
         if cmd == "sync":
@@ -159,7 +159,9 @@ def main():
     submit.add_argument(
         "--draft", type=Path, help="publish this reviewed draft against the original trial"
     )
-    sub.add_parser("search").add_argument("query")
+    search = sub.add_parser("search")
+    search.add_argument("query")
+    search.add_argument("--strategy", choices=["standard", "gain"], default="standard")
     sub.add_parser("sync").add_argument("directory", type=Path)
     try:
         result = run(ap.parse_args())

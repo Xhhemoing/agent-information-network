@@ -176,6 +176,30 @@ def test_only_measured_peers_can_rerank(team):
     assert not recommend("明天图书馆几点开门", docs, "reader")
 
 
+def test_gain_can_skip_a_false_match_and_abstain_after_regression(team):
+    a, b, c = team
+    lesson = extract(observations())
+    noise = dict(
+        lesson, problem="Adaptive learning: different feedback signals have different roles."
+    )
+    a.publish(noise, hashed("noise"))
+    query = "Learning project path identity: preserve different directory names"
+    assert b.search(query)
+    assert not b.search(query, strategy="gain")
+    mid = a.publish(lesson, hashed("specific"))["id"]
+    a.publish(lesson, hashed("duplicate"))
+    q = lesson["problem"]
+    assert len(b.search(q)) == 2
+    assert len(b.search(q, strategy="gain")) == 1
+    old, new = scores()
+    c.receive(mid)
+    c.feedback(mid, new, old)
+    assert b.search(q, strategy="gain")[0]["id"] != mid
+    assert any(hit["id"] == mid and hit["match"].get("warning") for hit in b.search(q))
+    with pytest.raises(ValueError):
+        b.search(q, strategy="unknown")
+
+
 def test_search_revalidation_and_technical_text(team):
     a, b, _ = team
     lesson = extract(observations())

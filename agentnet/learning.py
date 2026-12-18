@@ -169,8 +169,81 @@ def build_index(cards, agent):
     return docs, postings, avg
 
 
-def rank_index(text, index, *, verify=None):
+_GENERIC = frozenset(
+    [
+        "only",
+        "different",
+        "same",
+        "even",
+        "before",
+        "after",
+        "when",
+        "under",
+        "over",
+        "from",
+        "between",
+        "during",
+        "through",
+        "other",
+        "keep",
+        "rather",
+        "than",
+        "about",
+        "using",
+        "without",
+        "into",
+        "with",
+        "then",
+        "should",
+        "where",
+        "across",
+        "each",
+        "already",
+    ]
+)
+
+
+def _select_by_gain(candidates, *, budget=600):
+    """Greedy marginal utility in paired-outcome units, not a calibrated probability."""
+    pool = []
+    for r, reason in candidates:
+        counts = r.get("impact", {}).get("counts", {})
+        fixed, broken, held, missed = (
+            counts.get(k, 0) for k in ("fixed", "broken", "held", "missed")
+        )
+        # A weak prior keeps new lessons eligible. One regression costs two fixes.
+        # Stable controls inform risk, not the chance of repairing a failing case.
+        benefit = (1 + fixed) / (4 + fixed + missed) - 2 * broken / (4 + broken + held)
+        cost = sum(len(v) for v in r["lesson"].values())
+        features = set(document_terms(r["lesson"]["method"]))
+        pool.append((r, reason, benefit, cost, features))
+    selected = []
+    covered = set()
+    while pool and len(selected) < 3:
+        best = None
+        threshold = 0.0
+        for i, (_, reason, benefit, cost, features) in enumerate(pool):
+            if cost > budget or not features:
+                continue
+            novelty = len(features - covered) / len(features)
+            gain = benefit * reason["relevance"] * novelty - 0.06 - 0.00015 * cost
+            if gain > threshold:
+                best, threshold = i, gain
+        if best is None:
+            break
+        r, reason, _, cost, features = pool.pop(best)
+        selected.append(
+            (r, dict(reason, score=round(threshold, 6), strategy="gain", characters=cost))
+        )
+        covered.update(features)
+        budget -= cost
+    return selected
+
+
+def rank_index(text, index, *, verify=None, strategy="standard"):
     """Field-weighted BM25. Feedback never creates a lexical or semantic hit."""
+    if strategy not in ("standard", "gain"):
+        raise ValueError("unknown retrieval strategy")
     docs, postings, avg = index
     if not docs or not text.strip():
         return []
@@ -193,6 +266,14 @@ def rank_index(text, index, *, verify=None):
         threshold = 0.68 if len(text) > 120 or len(text) < 16 else 0.625
         if not lexical and sim < threshold:
             continue
+        if strategy == "gain" and sim < threshold:
+            # A common word in the method alone is insufficient to transfer advice.
+            anchors = {t for t in hits if t in p and t not in _GENERIC and not t.startswith("@")}
+            specific = any(
+                t.isdigit() or any(c in t for c in "._-") or len(t) >= 10 for t in anchors
+            )
+            if not specific and len(anchors) < 2 and concepts < 2:
+                continue
         if r.get("superseded_by"):
             continue
         norm = 1.2 * (0.25 + 0.75 * (p.total() + m.total()) / avg)
@@ -222,7 +303,13 @@ def rank_index(text, index, *, verify=None):
     )
     candidates = []
     for r, reason in ranked:
-        if candidates and reason["relevance"] < candidates[0][1]["relevance"] - 0.12:
+        if (
+            strategy == "standard"
+            and candidates
+            and reason["relevance"] < candidates[0][1]["relevance"] - 0.12
+        ):
+            break
+        if strategy == "gain" and (reason["relevance"] < 0.25 or len(candidates) >= 12):
             break
         if verify is not None:
             r = verify(r)
@@ -232,10 +319,13 @@ def rank_index(text, index, *, verify=None):
         reports = impact.get("regressions", 0)
         if impact.get("quarantined", reports >= 2):
             continue
-        reason["effect"] = max(-0.12, min(0.12, impact.get("adjustment", 0)))
+        if strategy == "standard":
+            reason["effect"] = max(-0.12, min(0.12, impact.get("adjustment", 0)))
         if reports:
             reason["warning"] = "regression_reported"
         candidates.append((r, reason))
+    if strategy == "gain":
+        return _select_by_gain(candidates)
     measured = all(r.get("impact", {}).get("receivers") for r, _ in candidates)
     for _, reason in candidates:
         if not measured and reason["effect"] > 0:
