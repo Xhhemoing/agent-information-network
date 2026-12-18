@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .hub import revision_score
 from .learning import build_index, checked, hashed, paired_feedback, rank_index, validate
 
 
@@ -28,20 +29,39 @@ def verify_events(events, keys):
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+    verified = {}
+    unverified = 0
     for event in events:
         kind = event["kind"]
+        if kind == "invalidate":
+            verified.pop((event["actor"], event["detail"]["evidence"]), None)
+            continue
         if kind not in ("publish", "effect"):
             continue
         actor = event["actor"]
         detail = dict(event["detail"])
         signature = detail.pop("signature", None)
         if not signature or actor not in keys:
+            if kind == "effect":
+                unverified += 1
+                event["verification"] = "unverified"
+                continue
             raise ValueError("missing signature or unpinned account")
         key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(keys[actor]))
         try:
             key.verify(bytes.fromhex(signature), signed_bytes(actor, kind, event["method"], detail))
         except InvalidSignature as exc:
             raise ValueError("invalid event signature") from exc
+        event["verification"] = "verified"
+        if kind == "effect":
+            if (
+                actor == events[0]["actor"]
+                or detail["fingerprint"] != events[0]["detail"]["fingerprint"]
+            ):
+                raise ValueError("feedback origin mismatch")
+            verified[(actor, detail["evidence"])] = detail
+    last = {actor: detail for (actor, _), detail in verified.items()}
+    return last, unverified
 
 
 class Client:
@@ -72,6 +92,7 @@ class Client:
             follow_redirects=False,
         )
         self._catalog = (None, None)
+        self._verified = {}
         self.signing_key = signing_key
         self.trusted_keys = trusted_keys
 
@@ -112,15 +133,19 @@ class Client:
         key = Ed25519PrivateKey.from_private_bytes(self.signing_key)
         return key.sign(signed_bytes(actor, kind, mid, detail)).hex()
 
-    def publish(self, lesson, source):
+    def publish(self, lesson, source, *, supersedes=None):
         """source must be an opaque SHA-256 commitment, never the raw document."""
         if not re.fullmatch("[a-f0-9]{64}", source):
             raise ValueError("invalid source digest")
         lesson = validate(lesson)
         body = {"lesson": lesson, "source": source}
+        if supersedes is not None:
+            body["supersedes"] = ident(supersedes)
         if self.signing_key is not None:
             actor = self.me()
             detail = {"source": source, "fingerprint": hashed([actor, source, lesson])}
+            if supersedes:
+                detail["supersedes"] = supersedes
             body["signature"] = self._sign(actor, "publish", None, detail)
         r = self._request("publish", body)
         if r["fingerprint"] != hashed([r["author"], source, lesson]):
@@ -136,6 +161,26 @@ class Client:
     def updates(self):
         return self._request("updates/mine")
 
+    def _trusted(self, card):
+        mid = card["id"]
+        cache_key = (mid, card["fingerprint"], self._catalog[0], hashed(self.trusted_keys))
+        if cache_key not in self._verified:
+            try:
+                trace = self.trace(mid)
+            except ValueError:
+                # Reject one unverifiable publication; never fall back to hub scoring.
+                return None
+            if (
+                trace["fingerprint"] != card["fingerprint"]
+                or trace["author"] != card["author"]
+                or trace["events"][0]["detail"].get("supersedes") != card.get("supersedes")
+            ):
+                raise ValueError("search result differs from signed origin")
+            self._verified[cache_key] = dict(
+                card, impact=trace["impact"], unverified=trace["unverified"]
+            )
+        return self._verified[cache_key]
+
     def search(self, query):
         """Rank on this device. Searching alone creates no receipt."""
         tag, index = self._catalog
@@ -144,14 +189,12 @@ class Client:
         if response.status_code != 304 or not tag:
             response.raise_for_status()
             index = build_index(response.json(), self.me())
+            self._verified.clear()
             self._catalog = (response.headers.get("etag"), index)
-        results = [dict(deepcopy(r), match=score) for r, score in rank_index(query, index)]
-        if self.trusted_keys is not None:
-            for hit in results:
-                trace = self.trace(hit["id"])
-                if trace["fingerprint"] != hit["fingerprint"] or trace["author"] != hit["author"]:
-                    raise ValueError("search result differs from signed origin")
-        return results
+        verify = self._trusted if self.trusted_keys is not None else None
+        return [
+            dict(deepcopy(r), match=score) for r, score in rank_index(query, index, verify=verify)
+        ]
 
     def receive(self, mid):
         return self._request(ident(mid) + "/receive", {})
@@ -183,7 +226,7 @@ class Client:
             raise ValueError("invalid evidence digest")
         return self._request(ident(mid) + "/effect/" + evidence, method="DELETE")
 
-    def trace(self, mid):
+    def _chain(self, mid):
         t = self._request(ident(mid) + "/trace")
         prev = ""
         for e in t["events"]:
@@ -199,7 +242,31 @@ class Client:
             or t["events"][0]["detail"]["fingerprint"] != t["fingerprint"]
         ):
             raise ValueError("origin mismatch")
-        if self.trusted_keys is not None:
-            verify_events(t["events"], self.trusted_keys)
-            t["signatures_verified"] = True
+        return t
+
+    def trace(self, mid):
+        t = self._chain(mid)
+        if self.trusted_keys is None:
+            return t
+        chain = t
+        versions = []
+        seen = {mid}
+        unverified = 0
+        while True:
+            last, ignored = verify_events(chain["events"], self.trusted_keys)
+            versions.append(last)
+            unverified += ignored
+            parent = chain["events"][0]["detail"].get("supersedes")
+            if not parent:
+                break
+            if parent in seen:
+                raise ValueError("invalid lineage")
+            seen.add(parent)
+            chain = self._chain(parent)
+            if chain["author"] != t["author"]:
+                raise ValueError("revision author mismatch")
+        t["impact"] = revision_score(versions[::-1])
+        t["unverified"] = unverified
+        t["signatures_verified"] = unverified == 0
+        t["publication_verified"] = True
         return t

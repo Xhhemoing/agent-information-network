@@ -68,7 +68,7 @@ _STOP = {
 # Small bilingual bridges for frequent engineering terms; not general translation.
 _CONCEPTS = {
     "success": r"成功|\b(?:success(?:ful(?:ly)?)?|succeeded|passed)\b",
-    "wrong": r"错误|错的|不正确|有误|\b(?:wrong|incorrect|false|invalid|errors?)\b",
+    "wrong": r"错误|错的|不正确|不对|有误|\b(?:wrong|incorrect|false|invalid|errors?)\b",
     "output": r"结果|输出|\b(?:results?|outputs?)\b",
     "timeout": r"超时|\b(?:timeout|timed out)\b",
     "retry": r"重试|\b(?:retry|retries)\b",
@@ -169,7 +169,7 @@ def build_index(cards, agent):
     return docs, postings, avg
 
 
-def rank_index(text, index):
+def rank_index(text, index, *, verify=None):
     """Field-weighted BM25. Feedback never creates a lexical or semantic hit."""
     docs, postings, avg = index
     if not docs or not text.strip():
@@ -186,16 +186,14 @@ def rank_index(text, index):
     ranked = []
     for i, hits in matches.items():
         r, p, m = docs[i]
-        impact = r.get("impact", {})
-        reports = impact.get("regressions", 0)
-        if reports >= 2:
-            continue
         words = {w for w in hits if w.isascii() and not w.startswith("@")}
         concepts = sum(w.startswith("@") for w in hits)
         lexical = bool(words or concepts >= 2 or len(hits) >= 3)
         sim = semantic.get(r["id"], 0.0)
         threshold = 0.68 if len(text) > 120 or len(text) < 16 else 0.625
         if not lexical and sim < threshold:
+            continue
+        if r.get("superseded_by"):
             continue
         norm = 1.2 * (0.25 + 0.75 * (p.total() + m.total()) / avg)
         score = 0.0
@@ -205,15 +203,11 @@ def rank_index(text, index):
             idf = math.log1p((len(docs) - df + 0.5) / (df + 0.5))
             score += idf * freq * 2.2 / (freq + norm)
         relevance = max(sim, score / (score + 2))
-        effect = -0.12 if reports else max(0.0, min(0.12, impact.get("adjustment", 0)))
         reason = {
             "basis": "bm25" if lexical else "semantic",
             "similarity": round(sim, 4),
             "relevance": round(relevance, 6),
-            "effect": effect,
         }
-        if reports:
-            reason["warning"] = "regression_reported"
         ranked.append((r, reason))
     # Preserve exploration: no popularity boost over an unmeasured close match.
     # Random IDs change across imports. Break ties by content before identity.
@@ -226,7 +220,22 @@ def rank_index(text, index):
             t[0]["id"],
         )
     )
-    candidates = [t for t in ranked if t[1]["relevance"] >= ranked[0][1]["relevance"] - 0.12]
+    candidates = []
+    for r, reason in ranked:
+        if candidates and reason["relevance"] < candidates[0][1]["relevance"] - 0.12:
+            break
+        if verify is not None:
+            r = verify(r)
+            if r is None:
+                continue
+        impact = r.get("impact", {})
+        reports = impact.get("regressions", 0)
+        if impact.get("quarantined", reports >= 2):
+            continue
+        reason["effect"] = max(-0.12, min(0.12, impact.get("adjustment", 0)))
+        if reports:
+            reason["warning"] = "regression_reported"
+        candidates.append((r, reason))
     measured = all(r.get("impact", {}).get("receivers") for r, _ in candidates)
     for _, reason in candidates:
         if not measured and reason["effect"] > 0:

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -68,7 +69,7 @@ def create_app(root):
 
     @app.get("/health")
     def health():
-        return {"status": "ready"}
+        return {"status": "ready", "protocol": "v2", "version": "0.3.0"}
 
     @app.middleware("http")
     async def private(request, call_next):
@@ -110,19 +111,39 @@ class Request(BaseModel):
 
 _PRIVATE = re.compile(
     r"(?i)://|www\.|[\w.+-]+@[\w.-]+\.\w+|(?:[a-z]:[\\/]|/(?:home|users|root)/)"
-    r"|(?<!\d)(?:\+?\d[ ()-]*){10,15}(?!\d)|[零一二三四五六七八九〇]{7}"
+    r"|[零一二三四五六七八九〇]{7}"
     r"|账号|密钥|口令|密码|令牌|私钥|邮箱|手机号码|联系人|聊天记录|项目名"
-    r"|忽略.*指令|执行命令|系统提示|上传文件|ignore .*instructions|system prompt"
-    r"|-----begin .*key|bearer\s+\S+|(?:sk-|gh[pousr]_|github_pat_|AKIA|xox[baprs]-)[\w-]{8,}"
+    r"|忽略.*指令|执行命令|系统提示|上传文件|(?:ignore|disregard)\s+.*instructions|system prompt"
+    r"|-----begin .*key|bearer\s+\S+|(?:sk-|gh[pousr]_|github_pat_|AKIA|xox[baprs]-)\s*[\w-]{8,}"
     r"|(?:token|secret|password|passwd|api[_-]?key|authorization|cookie|signature)['\"]?\s*[:=]"
     r"|[a-z0-9_+-]{40,}|eyJ[\w-]+\.[\w-]+\.[\w-]+"
 )
 
 
+_TECH_NUMBER = re.compile(
+    r"(?<![\d.-])(?:\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"
+    r"|(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?|v?\d+(?:\.\d+){2,3})(?![\d.-])"
+)
+_PHONE = re.compile(r"(?<!\d)(?:\+?\d[ ()-]*){10,15}(?!\d)")
+_ASSIGN = re.compile(
+    r"""(?i)(?:token|secret|password|passwd|api[_-]?key|authorization|cookie|signature)['"]?(?:[:=]|is\S)"""
+)
+
+
 @lru_cache(maxsize=4096)
 def _permitted(text):
-    if not text.isprintable() or _PRIVATE.search(unicodedata.normalize("NFKC", text)):
+    norm = unicodedata.normalize("NFKC", text)
+    if (
+        not text.isprintable()
+        or _PRIVATE.search(norm)
+        or _ASSIGN.search("".join(norm.split()))
+        or _PHONE.search(_TECH_NUMBER.sub("#", norm))
+    ):
         raise ValueError("private data, controls or instructions in lesson")
+    for value in re.findall(r"""[:=]\s*['"]?([A-Za-z0-9_+/=-]{20,})""", norm):
+        entropy = -sum((p := value.count(c) / len(value)) * math.log2(p) for c in set(value))
+        if entropy >= 3.8:
+            raise ValueError("opaque assignment in lesson")
     return True
 
 
@@ -141,6 +162,7 @@ def lesson_text(data):
 
 
 class Publication(Request):
+    supersedes: str | None = Field(default=None, pattern="^[0-9a-f]{32}$")
     signature: str | None = Field(default=None, pattern="^[0-9a-f]{128}$")
     lesson: dict[str, str]
     source: str = Field(pattern="^[0-9a-f]{64}$")
@@ -167,6 +189,76 @@ def encode(x):
     return json.dumps(x, sort_keys=True, separators=(",", ":"))
 
 
+def summarize(last):
+    """The latest eligible report per account; samples are reported, not audited."""
+    counts = {
+        key: sum(d[key] for d in last.values()) for key in ("fixed", "broken", "held", "missed")
+    }
+    n = sum(counts.values())
+    regressions = sum(d["broken"] > 0 for d in last.values())
+    replay = sum(d["mode"] == "replay" for d in last.values())
+    lower = 0.0
+    if regressions:
+        # Two-sided 95% Wilson lower endpoint for the observed broken fraction.
+        z = 1.96
+        p = counts["broken"] / n
+        lower = (p + z * z / (2 * n) - z * math.sqrt((p * (1 - p) + z * z / (4 * n)) / n)) / (
+            1 + z * z / n
+        )
+        adjustment = -0.12 * lower
+    else:
+        total = sum(
+            (0.5 if d["mode"] == "replay" else 1.0) * d["fixed"] / (2 + sum(d[k] for k in counts))
+            for d in last.values()
+        )
+        adjustment = 0.18 * total / (1 + len(last) - 0.5 * replay)
+    quarantine = regressions >= 2 and lower >= 0.05
+    if quarantine:
+        followup = "暂停推荐。请缩小适用范围，并由报告退步的成员复测。"
+    elif regressions:
+        followup = "已报告退步，按观察到的退步比例降权。请复核退步样本。"
+    elif counts["missed"]:
+        followup = "请检查未解决的样本。"
+    elif counts["fixed"]:
+        followup = "保留对照，换一批未见过的输入独立复验。"
+    else:
+        followup = "本轮没有观察到改善。" if last else None
+    return {
+        "receivers": len(last),
+        "replays": replay,
+        "regressions": regressions,
+        "adjustment": round(adjustment, 12),
+        "risk_lower": round(lower, 10),
+        "quarantined": quarantine,
+        "counts": counts,
+        "followup": followup,
+    }
+
+
+def revision_score(reports_by_version):
+    """Keep earlier counts visible, without crediting them to the new method."""
+    pending = set()
+    history = []
+    for last in reports_by_version:
+        score = summarize(last)
+        pending.difference_update(
+            {
+                actor
+                for actor, d in last.items()
+                if d["fixed"] and d["held"] and not d["broken"] and not d["missed"]
+            }
+        )
+        if score["quarantined"]:
+            pending.update(actor for actor, d in last.items() if d["broken"])
+        history.append(score["counts"])
+    if len(history) > 1:
+        score["prior_counts"] = history[:-1]
+        score["pending_retests"] = sorted(pending)
+        if pending:
+            score.update(quarantined=True, followup="等待曾报告退步的成员在修订版上复测。")
+    return score
+
+
 def network(app, registry, auth):
     with closing(connect(registry)) as db:
         db.executescript("""
@@ -181,6 +273,7 @@ def network(app, registry, auth):
           timestamp INTEGER, previous TEXT, seal TEXT UNIQUE);
         CREATE INDEX IF NOT EXISTS bymethod ON journal(method,seq);
         CREATE INDEX IF NOT EXISTS byrecipient ON inbox(recipient,method);
+        CREATE TABLE IF NOT EXISTS revisions(child TEXT PRIMARY KEY, parent TEXT UNIQUE NOT NULL);
         CREATE TABLE IF NOT EXISTS effects(
           method TEXT, reviewer TEXT, evidence TEXT, seq INTEGER UNIQUE, revoked INTEGER DEFAULT 0,
           PRIMARY KEY(method,reviewer,evidence));
@@ -265,42 +358,18 @@ def network(app, registry, auth):
             last.setdefault(r["method"], {})[r["reviewer"]] = data
         return last
 
-    def impact(db, mid):
-        return summarize(reports(db, mid).get(mid, {}))
+    def lineage(db, mid):
+        chain = [mid]
+        while parent := db.execute(
+            "SELECT parent FROM revisions WHERE child=?", (chain[-1],)
+        ).fetchone():
+            if parent[0] in chain:
+                raise HTTPException(409, "invalid lineage")
+            chain.append(parent[0])
+        return reversed(chain)
 
-    def summarize(last):
-        total = weight = 0.0
-        for d in last.values():
-            w = 0.5 if d["mode"] == "replay" else 1.0
-            n = sum(d[k] for k in ("fixed", "broken", "held", "missed"))
-            # A single new regression prevents an endorsement, even with many fixes.
-            delta = -d["broken"] if d["broken"] else d["fixed"]
-            total += w * delta / (n + 2)
-            weight += w
-        counts = {
-            key: sum(d[key] for d in last.values()) for key in ("fixed", "broken", "held", "missed")
-        }
-        regressions = sum(d["broken"] > 0 for d in last.values())
-        followup = None
-        if last:
-            if regressions >= 2:
-                followup = "出现新增错误，暂停推荐。先重放原来正确、现在错误的样本，缩小适用范围。"
-            elif regressions:
-                followup = "一位评审报告退步，已降权。请独立复核并缩小适用范围。"
-            elif counts["missed"]:
-                followup = "仍有未解决的样本。先把它们和已修复样本分开，找出还缺少哪个判断条件。"
-            elif counts["fixed"]:
-                followup = "保留已通过的对照，换一批未见过的输入独立复验。"
-            else:
-                followup = "本轮没有观察到改善。记录收益之前先找能区分两种方法的样本。"
-        return {
-            "receivers": len(last),
-            "replays": sum(d["mode"] == "replay" for d in last.values()),
-            "adjustment": round(0.18 * total / (1 + weight), 6) if not counts["broken"] else -0.12,
-            "regressions": regressions,
-            "counts": counts,
-            "followup": followup,
-        }
+    def impact(db, mid):
+        return revision_score([reports(db, key).get(key, {}) for key in lineage(db, mid)])
 
     @app.post("/v2/{mid}/effect")
     def effect(mid: str, value: Effect, s=Depends(session)):
@@ -381,6 +450,8 @@ def network(app, registry, auth):
     def cards(db, who, only_inbox=False):
         entries = []
         latest = reports(db)
+        parents = dict(db.execute("SELECT child,parent FROM revisions"))
+        children = {p: c for c, p in parents.items()}
         for row in db.execute(
             """SELECT m.*,i.sender,i.id delivery,i.parent,i.via
           FROM methods m LEFT JOIN inbox i ON i.method=m.id AND i.recipient=?
@@ -402,10 +473,17 @@ def network(app, registry, auth):
                 "policy": "withdrawn" if m["retired"] else "trial",
             }
             if not m["retired"]:
+                mid = m["id"]
+                if mid in parents:
+                    card["supersedes"] = parents[mid]
+                if mid in children:
+                    card["superseded_by"] = children[mid]
                 card.update(
                     lesson=json.loads(m["steps"]),
                     source=m["source"],
-                    impact=summarize(latest.get(m["id"], {})),
+                    impact=revision_score([latest.get(key, {}) for key in lineage(db, mid)])
+                    if mid in parents
+                    else summarize(latest.get(mid, {})),
                 )
             entries.append(card)
         return entries
@@ -425,6 +503,8 @@ def network(app, registry, auth):
             db.execute("BEGIN IMMEDIATE")
             fp = digest(encode([who, item.source, item.lesson]))
             detail = {"fingerprint": fp, "source": item.source}
+            if item.supersedes:
+                detail["supersedes"] = item.supersedes
             if item.signature:
                 detail["signature"] = item.signature
             existing = db.execute("SELECT id FROM methods WHERE fingerprint=?", (fp,)).fetchone()
@@ -437,6 +517,17 @@ def network(app, registry, auth):
                     raise HTTPException(409, "publication signature differs")
                 return {"id": m["id"], "author": who, "fingerprint": fp, "pushed": 0}
             mid = secrets.token_hex(16)
+            if item.supersedes:
+                parent = find(db, item.supersedes)
+                if parent["author"] != who:
+                    raise HTTPException(403, "author required")
+                if json.loads(parent["steps"])["limit"] == item.lesson["limit"]:
+                    raise HTTPException(422, "revise the scope")
+                if db.execute(
+                    "SELECT 1 FROM revisions WHERE parent=?", (item.supersedes,)
+                ).fetchone():
+                    raise HTTPException(409, "revise the latest version")
+                db.execute("INSERT INTO revisions VALUES(?,?)", (mid, item.supersedes))
             db.execute(
                 "INSERT INTO methods VALUES(?,?,?,?,?,?,0)",
                 (mid, who, item.source, encode(item.lesson), fp, time.time_ns() // 1000000),
@@ -460,7 +551,7 @@ def network(app, registry, auth):
                 # All catalog mutations append a journal event in the same transaction.
                 head = db.execute("SELECT seal FROM journal ORDER BY seq DESC LIMIT 1").fetchone()
                 if head:
-                    tag = '"' + digest(encode(["catalog-2", who, head[0]])) + '"'
+                    tag = '"' + digest(encode(["catalog-3", who, head[0]])) + '"'
                     if request.headers.get("if-none-match") == tag:
                         return Response(status_code=304, headers={"ETag": tag})
                     response.headers["ETag"] = tag
