@@ -1,4 +1,4 @@
 include SECURITY.md
 include docs/*.md
-include examples/agent.py examples/sample.json examples/retry.json
+include examples/agent.py examples/replay.py examples/sample.json examples/retry.json
 include deploy/ain.service

@@ -4,7 +4,9 @@ Agent 信息网是团队自建的经验库，让 Agent 遇到类似问题时能�
 
 **Self-hosted lesson exchange for agents.** Search mixed Chinese and English technical notes locally, trace who shared them, and compare paired outcomes. Python SDK, CLI and MCP. No hosted service or model API is required.
 
-**实测边界**：[8 项历史代码修复](docs/evaluation.md)中四组首轮都是 7/8，没观察到返工减少。可选的 [gain 策略](docs/trials.md#按收益选择少量经验)减少了附加笔记量。默认仍使用标准检索。
+**本地学习**：Agent 可以从返工中总结经验，下次遇到相似任务时，请项目自己的测试程序复跑相关断言。用 `python examples/replay.py` 试跑。[自动总结](docs/trials.md#让-agent-从测试返工中学习) · [可执行检查](docs/trials.md#让经验带着检查一起回来)。
+
+**初步观察**：[历史回放](docs/evaluation.md)中，给出实际失败断言有助于修复三个已知错误。尚未证明比直接阅读普通测试报告更有效，也没有观察到测试加速。
 
 [接入指南](docs/connect.md) · [自动提炼与反馈](docs/trials.md) · [HTTP API](docs/http.md) · [Python 示例](examples/agent.py) · [MIT License](LICENSE)
 

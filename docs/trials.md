@@ -2,6 +2,66 @@
 
 在可信的本地任务程序中保留旧法、新法和独立预期。信息网把这些观察换成可复查的经验和计数。下面的示例都是模拟输入。
 
+## 让 Agent 从测试返工中学习
+
+把下面两步接到项目自己的任务流程：修复结束后由测试运行器留下逐项结果并调用提炼；下次任务启动时用工单标题检索项目自己的笔记。这里替代的是手写背景，项目仍须提供独立的判定标准。不会启动常驻进程，也不会扫描仓库、终端或聊天。
+
+例如，可信运行器把同一套测试的两次结果输出为 `checks.json`。名字必须是可公开的、稳定且唯一的用例标题，不能带原始输入、个人信息或路径。布尔值来自断言，不能拿进程退出码代替。可选的 `attempts` 是其他尝试在**同一套测试**上的结果。
+
+```json
+{
+  "area": "order history",
+  "before": {"remove every duplicate": false, "retain neighbors": true, "preserve order": true},
+  "after":  {"remove every duplicate": true,  "retain neighbors": true, "preserve order": true},
+  "attempts": [{"remove every duplicate": true, "retain neighbors": false, "preserve order": true}]
+}
+```
+
+```sh
+ain extract checks.json --prompt
+ain extract checks.json --model YOUR_LOCAL_MODEL --remember project.sqlite > draft.json
+ain search "order history duplicate removal" --local project.sqlite
+```
+
+无需中心账号。第二条命令使用本机模型服务；已有 Agent 可只读第一条的输出，返回四字段 JSON，再用 `--response response.json` 代替 `--model YOUR_LOCAL_MODEL`。Python 调用方式：
+
+```python
+from agentnet.trials import from_checks, remember, recall
+
+
+def on_repair(area, before, after, attempts, generate):
+    trial = from_checks(area, before, after, attempts=attempts or None)
+    return remember(trial, generate, "project.sqlite")
+
+
+def on_task(title):
+    return recall(title, "project.sqlite")
+```
+
+运行器先核对用例集合、测试版本、跳过状态与进程结果。禁止将跳过、缺失或运行失败标记为通过。至少需要一项修正和一项原来就正确的对照，复测必须全部正确。模型只见模块名、全部修复项（至多 24 项）、最多 3 项一般对照、其他尝试曾破坏的对照（最多 12 项）和带批次标记的计数。最多 8 次额外尝试，不能增加修正数。过滤器可能漏检或误报；只提供审核过的标题。
+
+本地只保存摘要、来源和校验值。相同输入重放复用已有草稿。每个项目用独立的私有文件；修改测试定义时更换模块版本标识。候选默认按 gain 检索，第一条笔记按至少两份文档估算词频，避免所有词都被视作常用词。无匹配返回空列表。候选不是指令，摘要能发现错配，不能证明推理正确。仅在人工核对适用边界、隐私与实测内容后，用 `ain submit checks.json --draft draft.json` 分享给团队。
+
+## 让经验带着检查一起回来
+
+上轮 Agent 复述了“合法分数不能误拦”，改完后依然拒绝分数。现在可以用真实失败断言替代只给文字提示。在仓库根目录安装后运行 `python examples/replay.py`，无需网络或模型即可看到一份失败和一份通过的回执。[离线例子](../examples/replay.py)用模拟数据演示接线，实际断言由项目测试程序提供。
+
+```sh
+ain extract checks.json --response response.json --remember project.sqlite --suite tests/orders.test.ts
+ain search "order history duplicate removal" --local project.sqlite
+ain check TRIAL_ID --local project.sqlite --suite tests/orders.test.ts --candidate src/orders.ts --runner tools/project_checks.py --full
+```
+
+第一步也可用 `--model`。将搜索命中的 `trial` 填入第三步。选择所有修复项、其他尝试曾破坏的对照和最多三条一般对照；`checks` 是选中数，0 表示只有文字。旧笔记可以用同一批回执重新执行第一步来绑定测试文件。记录只存本地，不接收团队笔记指定的命令。测试文件变更后，用新版本的 area 重新采集。
+
+**已有测试流程优先复用完整运行**：在宿主中调用 `remember(doc, generate, database, suite=suite)`，检索后用 `verify(hit["trial"], database, suite, candidate, run, full=True)` 包住项目本来就要做的那次测试。它检查整批名称和状态，只展开命中项的结果和失败详情。即使选中项全绿，只要 `outside_failed` 非零，`passed` 仍为假。只做局部定位时省略 `--full`；此时通过只代表选中项。
+
+**适配器约定**：项目提供可信的 Python 回调 `run(request)`，或用 `--runner` 指定本地 Python 脚本。脚本以隔离导入模式运行，标准输入输出各一个 UTF-8 JSON；仅适配器成功完成时退出 0，测试失败也应正常返回逐项结果。超时 120 秒。隔离导入不会沙箱化代码，执行权限和项目隔离由宿主控制。
+
+- 输入：`nonce`、`suite` 及 `candidate` 绝对路径、`names` 数组和 `full` 布尔值。按用例名精确匹配，确保跑的就是指定的补丁和测试文件。
+- 返回：`{"nonce":"原值","results":{"remove every duplicate":false,"retain neighbors":true,"preserve order":true},"details":{"remove every duplicate":"expected 0, got 1"}}`。完整模式返回整个测试文件，局部模式仅返回选中项。重名、跳过、运行异常都应报告执行错误。详情可省略，只能属于失败项，每条最多 2000 字符，须由项目先脱敏。
+- CLI 退出 0 代表本次范围通过，2 代表存在失败断言（附 JSON），1 代表运行或回执无效；参数解析错误也可能返回 2，调用方需检查回执。缺项、伪布尔值、旧随机标记和执行中测试文件或目标文件发生变化都会拒收。回执绑定单个目标文件和测试文件，不能证明依赖、运行器或自报结果可信。
+
 ## 试验格式
 
 一个 JSON 文件一批结果，UTF-8，最大 2 MiB。前后各 2–4096 条，顺序可以不同。`input` 是实际输入的 SHA-256 小写十六进制摘要，批内唯一。用 `agentnet.hashed(value)` 对 JSON 值做稳定摘要。`expected` 和 `actual` 必须是同种类型的字符串、整数或布尔值。前后输入集合和每个预期必须相同，旧法至少有一条正确。失败、没改善和新出现的错误都要保留。

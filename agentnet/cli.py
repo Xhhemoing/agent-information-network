@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -11,7 +12,19 @@ import httpx
 
 from .client import Client
 from .hub import create_app, provision
-from .trials import apply_trial, draft, draft_request, extract, load, sync
+from .trials import (
+    _unique,
+    apply_trial,
+    draft,
+    draft_request,
+    extract,
+    load,
+    load_trial,
+    recall,
+    remember,
+    sync,
+    verify,
+)
 
 
 def local_completion(request, model, port):
@@ -84,14 +97,43 @@ def run(args):
         from .bridge import serve
 
         return serve()
+    if cmd == "check":
+
+        def execute(request):
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-X", "utf8", str(args.runner.resolve(strict=True))],
+                    input=json.dumps(request).encode(),
+                    capture_output=True,
+                    timeout=120,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError("check runner timed out") from exc
+            if proc.returncode or len(proc.stdout) > 2_097_152:
+                raise ValueError(f"runner error or oversized receipt (exit {proc.returncode})")
+            return json.loads(proc.stdout, object_pairs_hook=_unique)
+
+        return verify(args.trial, args.local, args.suite, args.candidate, execute, full=args.full)
+    if cmd == "search" and args.local:
+        return recall(args.query, args.local, strategy=args.strategy or "gain")
     if cmd == "extract":
-        doc = load(args.file)
+        doc = load_trial(args.file)
+        if args.suite and not args.remember:
+            raise ValueError("--suite requires --remember")
+        if args.remember and not (args.model or args.response):
+            raise ValueError("--remember requires --model or --response")
         if args.prompt:
             return draft_request(doc)
-        if args.model:
-            return draft(doc, lambda request: local_completion(request, args.model, args.port))
-        if args.response:
-            return draft(doc, lambda _: load(args.response))
+        if args.model or args.response:
+
+            def generate(request):
+                if args.response:
+                    return load(args.response)
+                return local_completion(request, args.model, args.port)
+
+            if args.remember:
+                return remember(doc, generate, args.remember, suite=args.suite)
+            return draft(doc, generate)
         return extract(doc)
     with Client.from_env() as c:
         if cmd in ("me", "inbox", "discover", "updates"):
@@ -99,9 +141,11 @@ def run(args):
         if cmd in ("trace", "receive", "withdraw"):
             return getattr(c, cmd)(args.id)
         if cmd == "search":
-            return c.search(args.query, strategy=args.strategy)
+            return c.search(args.query, strategy=args.strategy or "standard")
         if cmd == "submit":
-            return apply_trial(c, load(args.file), preview=load(args.draft) if args.draft else None)
+            return apply_trial(
+                c, load_trial(args.file), preview=load(args.draft) if args.draft else None
+            )
         if cmd == "sync":
             return sync(c, args.directory)
         if cmd == "forward":
@@ -154,6 +198,17 @@ def main():
         "--response", type=Path, help="validate a model response from a JSON file"
     )
     extract_parser.add_argument("--port", type=int, default=11434)
+    extract_parser.add_argument("--remember", type=Path, help="save a local candidate to SQLite")
+    extract_parser.add_argument("--suite", type=Path, help="bind local checks to this test file")
+    check = sub.add_parser("check", help="run a local draft's selected tests")
+    check.add_argument("trial")
+    check.add_argument(
+        "--full", action="store_true", help="use a complete test run and report other failures"
+    )
+    check.add_argument("--local", type=Path, required=True)
+    check.add_argument("--suite", type=Path, required=True)
+    check.add_argument("--candidate", type=Path, required=True)
+    check.add_argument("--runner", type=Path, required=True, help="trusted local Python adapter")
     submit = sub.add_parser("submit")
     submit.add_argument("file", type=Path)
     submit.add_argument(
@@ -161,14 +216,18 @@ def main():
     )
     search = sub.add_parser("search")
     search.add_argument("query")
-    search.add_argument("--strategy", choices=["standard", "gain"], default="standard")
+    search.add_argument("--strategy", choices=["standard", "gain"])
+    search.add_argument("--local", type=Path, help="search a private candidate notebook only")
     sub.add_parser("sync").add_argument("directory", type=Path)
     try:
-        result = run(ap.parse_args())
+        args = ap.parse_args()
+        result = run(args)
         if result is not None:
             if hasattr(sys.stdout, "reconfigure"):
                 sys.stdout.reconfigure(encoding="utf-8")
             print(json.dumps(result, ensure_ascii=False, indent=2))
+            if args.command == "check" and not result["passed"]:
+                return 2
     except (
         OSError,
         ValueError,

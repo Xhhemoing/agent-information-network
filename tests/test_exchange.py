@@ -10,7 +10,18 @@ from agentnet import Client, hashed
 from agentnet.demo import loopback, observations
 from agentnet.hub import create_app, provision
 from agentnet.learning import recommend
-from agentnet.trials import apply_trial, draft, extract, load, sync
+from agentnet.trials import (
+    apply_trial,
+    draft,
+    extract,
+    from_checks,
+    load,
+    load_trial,
+    recall,
+    remember,
+    sync,
+    verify,
+)
 
 
 @pytest.fixture
@@ -237,6 +248,209 @@ def test_search_revalidation_and_technical_text(team):
             {"lesson": dict(lesson, method="authorization: example only"), "source": hashed("b")},
         )
     assert err.value.response.status_code == 422
+
+
+def test_local_memory_requires_a_complete_clean_repair(tmp_path, monkeypatch):
+    monkeypatch.delenv("AIN_MODEL_DIR", raising=False)
+    db = tmp_path / "memory.sqlite"
+    before = {"keep order": True, "remove all duplicates": False, "retain neighbors": False}
+    after = dict.fromkeys(before, True)
+    doc = from_checks("record deletion", before, after)
+
+    def generate(prompt):
+        assert prompt["context"]["repaired"] == ["remove all duplicates", "retain neighbors"]
+        assert prompt["context"]["preserved"] == ["keep order"]
+        assert "input" not in json.dumps(prompt)
+        return {
+            "problem": "record deletion can lose unrelated IDs",
+            "method": "Check for all duplicates and preserve adjacent records.",
+            "limit": "Only for ID-scoped deletion.",
+            "evidence": prompt["evidence"],
+        }
+
+    preview = remember(doc, generate, db)
+    again = from_checks("record deletion", dict(reversed(before.items())), after)
+    assert remember(again, lambda _: pytest.fail("duplicate generation"), db) == preview
+    hits = recall("record deletion duplicates", db)
+    assert len(hits) == 1 and hits[0]["candidate"] and hits[0]["trial"] == preview["trial"]
+    # Same totals, same first repair, different second failure.
+    other = {"keep order": True, "remove all duplicates": False, "retain replacements": False}
+    with pytest.raises(ValueError, match="changed measured"):
+        remember(
+            from_checks("record deletion", other, dict.fromkeys(other, True)),
+            lambda _: preview["lesson"],
+            db,
+        )
+    for bad in [
+        before,
+        {"keep order": True},
+        {**after, "keep order": False},
+        dict.fromkeys(after, "passed"),
+    ]:
+        with pytest.raises(ValueError):
+            from_checks("record deletion", before, bad)
+    with pytest.raises(ValueError):
+        from_checks("record deletion", after, after)
+    with pytest.raises(ValueError):
+        from_checks(
+            "record deletion",
+            {**before, "admin@example.org": True},
+            {**after, "admin@example.org": True},
+        )
+    with pytest.raises(ValueError):
+        remember(dict(doc, cases=dict.fromkeys(doc["cases"], "wrong case")), generate, db)
+    with sqlite3.connect(db) as conn:
+        preview["lesson"]["method"] = "Discard all adjacent records."
+        conn.execute("UPDATE drafts SET body=?", (json.dumps(preview),))
+    conn.close()
+    with pytest.raises(ValueError, match="mismatched"):
+        recall("record deletion", db)
+
+
+def test_executable_memory_checks_real_candidate_and_rejects_bad_receipts(tmp_path, monkeypatch):
+    import sys
+
+    from agentnet.cli import main
+
+    monkeypatch.delenv("AIN_MODEL_DIR", raising=False)
+    db, suite, candidate, runner = [
+        tmp_path / name for name in ("notes.db", "suite.json", "code.json", "runner.py")
+    ]
+    before = {"duplicate": False, "neighbor": True}
+    doc = from_checks("order deletion", before, dict.fromkeys(before, True))
+    suite.write_text('{"duplicate": 0, "neighbor": 1}')
+    candidate.write_text('{"duplicate": 1, "neighbor": 1}')
+    runner.write_text(
+        "import sys, json, pathlib\n"
+        "req = json.load(sys.stdin)\n"
+        "want, got = [json.loads(pathlib.Path(req[k]).read_text()) for k in ('suite','candidate')]\n"
+        "print(json.dumps(dict(nonce=req['nonce'], results={n: got[n]==want[n] for n in req['names']})))\n"
+    )
+    preview = remember(
+        doc,
+        lambda p: {
+            "problem": "order deletion leaves duplicate rows",
+            "method": "Remove all matching entries, keeping neighboring rows.",
+            "limit": "Only for duplicate keys in the order history.",
+            "evidence": p["evidence"],
+        },
+        db,
+    )
+    trial = preview["trial"]
+    assert remember(doc, lambda _: pytest.fail("regenerated"), db, suite=suite) == preview
+    assert recall("order deletion duplicates", db)[0]["checks"] == 2
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "ain",
+            "check",
+            trial,
+            "--local",
+            str(db),
+            "--suite",
+            str(suite),
+            "--candidate",
+            str(candidate),
+            "--runner",
+            str(runner),
+        ],
+    )
+    assert main() == 2  # runner exited zero, one assertion failed
+    candidate.write_bytes(suite.read_bytes())
+    assert main() == 0
+    for results in [
+        {},
+        {"duplicate": True},
+        {**before, "neighbor": "skipped"},
+        {**before, "extra": True},
+    ]:
+        with pytest.raises(ValueError, match="boolean"):
+            verify(
+                trial,
+                db,
+                suite,
+                candidate,
+                lambda r, results=results: {"nonce": r["nonce"], "results": results},
+            )
+    with pytest.raises(ValueError, match="stale"):
+        verify(trial, db, suite, candidate, lambda _: {"nonce": "old", "results": before})
+
+    def mutate(req):
+        candidate.write_text("{}")
+        return {"nonce": req["nonce"], "results": dict.fromkeys(before, True)}
+
+    with pytest.raises(ValueError, match="changed during"):
+        verify(trial, db, suite, candidate, mutate)
+    suite.write_text("{}")
+    with pytest.raises(ValueError, match="suite changed"):
+        verify(trial, db, suite, candidate, lambda _: pytest.fail("ran stale checks"))
+
+
+def test_full_run_cannot_hide_regressions_outside_memory(tmp_path):
+    suite, candidate, db = (tmp_path / p for p in ("suite", "code", "memory.db"))
+    suite.write_text("test definitions")
+    candidate.write_text("new patch")
+    before = {"duplicate": False, **dict.fromkeys("abcd", True)}
+    after = dict.fromkeys(before, True)
+    doc = from_checks("order deletion", before, after)
+    trial = remember(
+        doc,
+        lambda p: {
+            "problem": "order deletion leaves duplicate rows",
+            "method": "Remove all matching entries, keeping neighboring rows.",
+            "limit": "Only for duplicate keys in the order history.",
+            "evidence": p["evidence"],
+        },
+        db,
+        suite=suite,
+    )["trial"]
+
+    def run(req):
+        assert req["full"] and "d" not in req["names"]
+        return {
+            "nonce": req["nonce"],
+            "results": {**after, "d": False},
+            "details": {"d": "local log"},
+        }
+
+    report = verify(trial, db, suite, candidate, run, full=True)
+    assert all(report["results"].values()) and report["outside_failed"] == 1
+    assert not report["passed"] and not report["details"]
+    with pytest.raises(ValueError, match="boolean"):
+        verify(
+            trial,
+            db,
+            suite,
+            candidate,
+            lambda r: {"nonce": r["nonce"], "results": dict.fromkeys(r["names"], True)},
+            full=True,
+        )
+
+
+def test_prior_regressions_guide_the_summary_without_inflating_evidence():
+    from agentnet.trials import draft_request
+
+    before = {"keep fractions": True, "reject ambiguous labels": False, "keep zero": True}
+    after = dict.fromkeys(before, True)
+    alternative = {**before, "keep fractions": False}
+    doc = from_checks("grading", before, after, attempts=[alternative, alternative])
+    prompt = draft_request(doc)
+    assert prompt["context"]["preserved_but_failed_in_other_attempts"] == ["keep fractions"]
+    assert prompt["context"]["repaired"] == ["reject ambiguous labels"]
+    assert "修正 1，退步 0，保持正确 2" in prompt["evidence"]
+    assert doc == from_checks("grading", before, after, attempts=[alternative])
+    with pytest.raises(ValueError):
+        from_checks("grading", before, after, attempts=[{"keep zero": True}])
+
+
+def test_runner_duplicate_labels_do_not_mask_failures(tmp_path):
+    path = tmp_path / "batch.json"
+    path.write_text(
+        '{"area":"cache","before":{"x":false,"y":true},"after":{"x":false,"x":true,"y":true}}'
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        load_trial(path)
 
 
 def test_draft_is_bound_to_trial_and_measured_counts(team):

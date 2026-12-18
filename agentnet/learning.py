@@ -240,7 +240,7 @@ def _select_by_gain(candidates, *, budget=600):
     return selected
 
 
-def rank_index(text, index, *, verify=None, strategy="standard"):
+def rank_index(text, index, *, verify=None, strategy="standard", local=False):
     """Field-weighted BM25. Feedback never creates a lexical or semantic hit."""
     if strategy not in ("standard", "gain"):
         raise ValueError("unknown retrieval strategy")
@@ -256,6 +256,8 @@ def rank_index(text, index, *, verify=None, strategy="standard"):
         for i, (r, _, _) in enumerate(docs):
             if r["id"] in semantic:
                 matches.setdefault(i, set())
+    # With one private draft, every token otherwise looks ubiquitous.
+    size = max(2, len(docs)) if local and strategy == "gain" else len(docs)
     ranked = []
     for i, hits in matches.items():
         r, p, m = docs[i]
@@ -281,7 +283,7 @@ def rank_index(text, index, *, verify=None, strategy="standard"):
         for term in sorted(hits):
             freq = 2 * p[term] + m[term]
             df = len(postings[term])
-            idf = math.log1p((len(docs) - df + 0.5) / (df + 0.5))
+            idf = math.log1p((size - df + 0.5) / (df + 0.5))
             score += idf * freq * 2.2 / (freq + norm)
         relevance = max(sim, score / (score + 2))
         reason = {
